@@ -117,6 +117,28 @@ async function build(
   }
 }
 
+/** A child compilation, as html-webpack-plugin creates for a template. */
+function childCompiler(root: string) {
+  return {
+    apply(compiler: any) {
+      compiler.hooks.make.tapAsync('child', (compilation: any, callback: (error?: Error) => void) => {
+        const child = compilation.createChildCompiler('child', { filename: 'tpl.out.js' }, [])
+        const { EntryPlugin } = compiler.webpack ?? compiler.rspack
+        new EntryPlugin(root, './tpl.js', { name: 'tpl' }).apply(child)
+        child.runAsChild((error: Error | null, entries: unknown, childCompilation: any) => {
+          if (error) {
+            return callback(error)
+          }
+          for (const childError of childCompilation.errors) {
+            compilation.errors.push(childError)
+          }
+          callback()
+        })
+      })
+    },
+  }
+}
+
 describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
   const files = {
     'entry.js': 'import { a } from "~/a"\nconsole.log(a)\n',
@@ -320,31 +342,42 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
       'tpl.js': 'import "./mid.js"\n',
       'mid.js': 'import "./secret.js"\n',
       'secret.js': '',
-    }, { error: true, trace }, root => ({
-      plugins: [{
-        apply(compiler: any) {
-          compiler.hooks.make.tapAsync('child', (compilation: any, callback: (error?: Error) => void) => {
-            const child = compilation.createChildCompiler('child', { filename: 'tpl.out.js' }, [])
-            const { EntryPlugin } = compiler.webpack ?? compiler.rspack
-            new EntryPlugin(root, './tpl.js', { name: 'tpl' }).apply(child)
-            child.runAsChild((error: Error | null, entries: unknown, childCompilation: any) => {
-              if (error) {
-                return callback(error)
-              }
-              for (const childError of childCompilation.errors) {
-                compilation.errors.push(childError)
-              }
-              callback()
-            })
-          })
-        },
-      }],
-    }))
+    }, { error: true, trace }, root => ({ plugins: [childCompiler(root)] }))
 
     expect(errors).toHaveLength(1)
     expect(errors[0]).toContain('Denied [importing `secret.js` from `mid.js`]')
     // The child runs again on a rebuild, and its mock file is reused
     expect(await edit('tpl.js', 'import "./mid.js"\n// edit\n')).toHaveLength(1)
+  })
+
+  // rspack adds a child's errors to the parent itself, and the child plugin forwards them too
+  it.skipIf(name === 'rspack')('reports an import in a child compilation and its parent once', async () => {
+    const root = project({
+      'entry.js': 'import "./mid.js"\n',
+      'tpl.js': 'import "./mid.js"\n',
+      'mid.js': 'import "./secret.js"\n',
+      'secret.js': '',
+    })
+    const violations: ImpoundViolationInfo[] = []
+    const compiler = bundlers[name]({
+      mode: 'development',
+      devtool: false,
+      context: root,
+      entry: join(root, 'entry.js'),
+      output: { path: join(root, 'dist') },
+      plugins: [childCompiler(root), ImpoundPlugin[name]({
+        cwd: root,
+        trace: true,
+        patterns: [[/secret/, 'Denied']],
+        onViolation: info => void violations.push(info),
+      })],
+    }) as any
+    const stats = await new Promise<any>((resolve, reject) => compiler.run((error: Error | null, stats: unknown) => error ? reject(error) : resolve(stats)))
+    await new Promise(resolve => compiler.close(resolve))
+
+    // rspack adds the child's error to the parent itself, and the child plugin forwards it too
+    expect(violations).toHaveLength(1)
+    expect(stats.hasErrors()).toBe(true)
   })
 
   it('reports an import from a module the bundler names differently', async () => {
@@ -396,6 +429,37 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     const server = await build([config('server.js')])
     expect(server.errors).toHaveLength(1)
     expect(server.proxies.join()).toContain('%3F0-')
+  })
+
+  it('reports a cached import which a matchResource names', async () => {
+    const root = project({
+      'entry.js': 'import "./virt.js!=!./id.cjs!./mid.txt"\n',
+      'id.cjs': 'module.exports = code => code\n',
+      'mid.txt': 'import "./secret.js"\n',
+      'secret.js': '',
+    })
+    const cache = name === 'webpack'
+      ? { type: 'filesystem', name: 'cached', cacheDirectory: join(root, '.cache') }
+      : { type: 'persistent', storage: { type: 'filesystem', directory: join(root, '.cache') } }
+    const build = async () => {
+      const compiler = bundlers[name]({
+        mode: 'development',
+        devtool: false,
+        context: root,
+        entry: join(root, 'entry.js'),
+        output: { path: join(root, 'out') },
+        cache,
+        plugins: [ImpoundPlugin[name]({ cwd: root, trace: true, include: [/virt\.js$/], patterns: [[/secret/, 'Denied']] })],
+      }) as any
+      const stats = await new Promise<any>((resolve, reject) => compiler.run((error: Error | null, stats: unknown) => error ? reject(error) : resolve(stats)))
+      await new Promise(resolve => compiler.close(resolve))
+      return stats.toJson({ all: false, errors: true }).errors!.map((error: any) => error.message as string)
+    }
+
+    // The third build restores the module from cache, so resolveId does not run for it
+    expect(await build()).toHaveLength(1)
+    expect(await build()).toHaveLength(1)
+    expect(await build()).toHaveLength(1)
   })
 
   it('reports an import once when two instances deny it', async () => {
