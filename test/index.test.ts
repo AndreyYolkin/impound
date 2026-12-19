@@ -1277,8 +1277,8 @@ describe('virtual modules', () => {
 })
 
 describe('reporting when the build is already failing', () => {
-  const lazy = () => {
-    const plugins = ImpoundPlugin.rollup({ trace: 'lazy', patterns: [['secret', 'Denied']] })
+  const lazy = (options: Partial<ImpoundOptions> = {}) => {
+    const plugins = ImpoundPlugin.rollup({ trace: 'lazy', patterns: [['secret', 'Denied']], ...options })
     const array = Array.isArray(plugins) ? plugins : [plugins]
     return array.find(plugin => plugin.name === 'impound')!
   }
@@ -1317,13 +1317,23 @@ describe('reporting when the build is already failing', () => {
     expect(error).toHaveBeenCalledTimes(1)
   })
 
-  it('reports without a position when another plugin cannot resolve', async () => {
+  it('reports an import resolved twice once', async () => {
     const plugin = lazy()
+    const error = vi.fn()
+    await (plugin as any).resolveId.call(ctx(error), 'secret', 'middle.js')
+    // A rebuild after a failed build can resolve it again
+    await (plugin as any).resolveId.call(ctx(error), 'secret', 'middle.js')
+    await (plugin as any).buildEnd.call(ctx(error))
+    expect(error).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports without a position when another plugin cannot resolve', async () => {
+    const plugin = lazy({ patterns: [[/secret/, 'Denied']] })
     const error = vi.fn()
     const context = { ...ctx(error), resolve: async () => null }
     await (plugin as any).resolveId.call(context, 'secret', 'middle.js')
-    // The second violation reuses the resolution
-    await (plugin as any).resolveId.call(context, 'secret', 'middle.js')
+    // A second violation reuses the resolution of the shared chain
+    await (plugin as any).resolveId.call(context, './secret', 'middle.js')
     await (plugin as any).buildEnd.call(context)
     expect(error).toHaveBeenCalledTimes(2)
   })

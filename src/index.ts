@@ -1279,6 +1279,11 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
       pending = []
       pendingViolations.set(key, pending)
     }
+    // A rebuild can resolve the same import again, for example after a failed build, but
+    // `warn: 'always'` reports every occurrence.
+    else if (!nativeTrace && !(violation.options.error === false && violation.options.warn === 'always') && pending.some(held => held.rawId === rawId)) {
+      return
+    }
     pending.push(violation)
   }
 
