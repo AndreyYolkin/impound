@@ -1392,6 +1392,33 @@ describe('trace mode parity on a real build', () => {
     expect(eager.message.startsWith('[plugin impound]')).toBe(true)
     expect(lazy.message.startsWith('[plugin impound]')).toBe(true)
   })
+
+  it('takes the import that survived a transform, not the last one in the file', async () => {
+    const plugins = ImpoundPlugin.rollup({ trace: 'lazy', patterns: [['secret', 'Denied']] })
+    const plugin = (Array.isArray(plugins) ? plugins : [plugins]).find(plugin => plugin.name === 'impound')!
+    const error = vi.fn()
+    const context = {
+      error,
+      resolve: async (id: string) => ({ id }),
+      getModuleInfo: (id: string) => ({
+        code: id === 'middle.js' ? 'import secret from "secret"\n' : 'import middle from "middle.js"',
+        importers: id === 'middle.js' ? ['entry.js'] : [],
+        isEntry: id === 'entry.js',
+      }),
+      fs: {
+        // The file on disk still has the import the transform removed
+        readFile: async (file: string) => file === 'middle.js'
+          ? 'import secret from "secret"\nconsole.log(1)\nimport secret from "secret"\n'
+          : '',
+      },
+    }
+
+    await (plugin as any).resolveId.call(context, 'secret', 'middle.js')
+    await (plugin as any).buildEnd.call(context)
+
+    expect(error).toHaveBeenCalledTimes(1)
+    expect(error.mock.calls[0]![0]).toContain('> 1 | import secret from "secret"')
+  })
 })
 
 describe('trace mode (lazy) graph walking', () => {
