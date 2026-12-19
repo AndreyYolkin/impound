@@ -175,6 +175,8 @@ interface ImportLocation {
   column: number
   statementStart: number
   statementEnd: number
+  /** Set when the file imports the same specifier more than once, so one location cannot tell them apart. */
+  repeated?: boolean
 }
 
 interface ModuleSource {
@@ -229,11 +231,14 @@ function getImportLocations(code: string, imports: readonly Import[]): Map<strin
       offset++
     }
 
+    const previous = locations.get(imp.specifier)
     locations.set(imp.specifier, {
       line,
       column: imp.start - lastNewline - 1,
       statementStart: imp.importStart,
       statementEnd: imp.importEnd,
+      // Only the last one is kept, so a repeat is marked rather than silently preferred.
+      ...previous && { repeated: true },
     })
   }
 
@@ -640,7 +645,7 @@ function nativeFile(module: NativeModule | null | undefined): string | undefined
 const IMPORT_START_RE = /\b(?:from|import)\s*(?:\(\s*)?(?:\/\*[^*]*\*\/\s*)?$/
 
 /** Find an import in a file as it was written, which may not be plain JavaScript. */
-function locateInSource(code: string, imports: Map<string, ImportLocation>, specifier: string): { line: number, column: number } | undefined {
+function locateInSource(code: string, imports: Map<string, ImportLocation>, specifier: string): { line: number, column: number, repeated?: boolean } | undefined {
   const loc = imports.get(specifier)
   if (loc) {
     return loc
@@ -679,8 +684,10 @@ function locateImport(
   original: string | undefined,
   compiled: () => string | null | undefined,
 ): LocatedImport | undefined {
+  // A specifier imported twice cannot be told apart in the original, where a transform may
+  // have removed the one the bundler kept, so the compiled code is used instead.
   const loc = original && locateInSource(original, lexImports(cache, `original:${file}`, original), specifier)
-  if (loc) {
+  if (loc && !loc.repeated) {
     return { code: original, line: loc.line, column: loc.column, original: true }
   }
   // A virtual module, or an import the file does not have because a plugin or loader added it
