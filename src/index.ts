@@ -1,6 +1,7 @@
 import type { Import } from 'es-module-lexer'
 import type { SourceMap } from 'rollup'
 import type { UnpluginBuildContext, UnpluginContext, UnpluginOptions } from 'unplugin'
+import { Buffer } from 'node:buffer'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
 import { isAbsolute, join, relative } from 'pathe'
@@ -8,10 +9,14 @@ import { createUnplugin } from 'unplugin'
 import { createFilter } from 'unplugin-utils'
 
 const PROXY_ID = '\0impound:proxy'
-const PROXY_ID_RE = /^\0impound:proxy$/
+const PROXY_ID_RE = /^\0impound:proxy(?:\?|$)/
+// `\0impound:proxy?<instance>-<denied id>` as unplugin names it on webpack and rspack
+const NATIVE_PROXY_RE = /%00impound%3Aproxy%3F(\d+)-([\w-]+)$/
+// The directories unplugin keeps virtual modules in on webpack and on rspack
+const NATIVE_VIRTUAL_RE = /[\\/](?:_virtual_|node_modules[\\/]\.virtual[\\/](?:\d+[\\/])?)([^\\/]+)$/
 
 // based on https://github.com/unjs/mocked-exports
-const PROXY_CODE = `
+const PROXY_FACTORY_CODE = `
 function createMock(name, overrides = {}) {
   const proxyFn = function () {};
   proxyFn.prototype.name = name;
@@ -32,8 +37,9 @@ function createMock(name, overrides = {}) {
   });
   return proxy;
 }
-export default createMock("mock");
 `.trim()
+const PROXY_CODE = `${PROXY_FACTORY_CODE}\nexport default createMock("mock");`
+const NATIVE_PROXY_CODE = `${PROXY_FACTORY_CODE}\nmodule.exports = createMock("mock");`
 
 export interface ImpoundTraceStep {
   /** The file path in this step of the import chain. */
@@ -106,8 +112,10 @@ export interface ImpoundSharedOptions {
    * Enable import tracing and code snippets in violation reports.
    *
    * `true` parses every module and materialises its sourcemap, so snippets point at
-   * original source. `'lazy'` collects nothing and reads the bundler's own graph at
-   * `buildEnd` instead.
+   * original source. On a Vite dev server it retains transform output and materialises
+   * sourcemaps for included modules, but only parses imports when a violation happens.
+   * It walks Vite's module graph for the chain. `'lazy'` collects nothing and reads the
+   * bundler's own graph at `buildEnd` instead.
    *
    * Use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
    * `buildEnd` when it shuts down, so violations would go unreported for the session.
@@ -249,6 +257,31 @@ function findImportLocation(
   }
 }
 
+/**
+ * Vite's alias plugin can replace the specifier before impound sees it. Match the path
+ * after an alias prefix against the resolved target, and use only a unique match.
+ */
+function findUniqueAliasedImport(imports: Map<string, ImportLocation>, rawId: string, id: string): ImportLocation | undefined {
+  if (!isAbsolute(rawId)) {
+    return
+  }
+  const target = `/${stripQuery(id).replace(/\.[^/.]+$/, '')}`
+  let match: ImportLocation | undefined
+  for (const [specifier, loc] of imports) {
+    if (RELATIVE_IMPORT_RE.test(specifier) || isAbsolute(specifier)) {
+      continue
+    }
+    const path = stripQuery(specifier).replace(/\.[^/.]+$/, '').split('/').slice(1).join('/')
+    if (target.endsWith(`/${path}`)) {
+      if (match) {
+        return
+      }
+      match = loc
+    }
+  }
+  return match
+}
+
 /** The graph accessors a backwards walk needs, whoever is supplying the graph. */
 interface TraceGraph {
   parents: (id: string) => Iterable<string>
@@ -258,13 +291,14 @@ interface TraceGraph {
 }
 
 /** Build an import trace from entry to the importer via BFS backwards through the graph. */
-function buildTrace(graph: TraceGraph, importer: string, maxDepth: number): ImpoundTraceStep[] {
+function buildTrace(graph: TraceGraph, importer: string, maxDepth: number, useFarthestAncestor = false): ImpoundTraceStep[] {
   // `cameFrom` maps each visited ancestor to the module that imports it, so the chain is
   // rebuilt by walking forwards from whichever entry is reached.
   const cameFrom = new Map<string, string | undefined>([[importer, undefined]])
   const queue = [importer]
   const depths = [1]
   let found: string | undefined
+  let farthest = importer
 
   for (let cursor = 0; cursor < queue.length && found === undefined; cursor++) {
     const current = queue[cursor]!
@@ -287,13 +321,19 @@ function buildTrace(graph: TraceGraph, importer: string, maxDepth: number): Impo
       }
       queue.push(parent)
       depths.push(depth + 1)
+      if (depth < maxDepth) {
+        farthest = parent
+      }
     }
   }
 
   // A path that never reached an entry is a truncated middle, and its first step must
   // not be presented as the entry.
   if (found === undefined) {
-    return [{ file: importer }]
+    if (!useFarthestAncestor || farthest === importer) {
+      return [{ file: importer }]
+    }
+    found = farthest
   }
 
   const chain: string[] = []
@@ -356,14 +396,62 @@ function eagerGraph(
   }
 }
 
-function formatTrace(trace: ImpoundTraceStep[], cwd?: string): string {
+function formatTrace(trace: ImpoundTraceStep[], cwd?: string, markEntry = true): string {
   return trace.map((step, i) => {
-    const file = cwd && isAbsolute(step.file) ? relative(cwd, step.file) : step.file
+    const displayFile = step.file.replace(/^(\/?)\0/, '$1')
+    const file = cwd && isAbsolute(displayFile) ? relative(cwd, displayFile) : displayFile
     const loc = step.line != null ? `:${step.line}:${step.column}` : ''
-    const entry = i === 0 ? ' (entry)' : ''
+    const entry = i === 0 && markEntry ? ' (entry)' : ''
     const imp = step.import ? ` (import "${step.import}")` : ''
     return `  ${i + 1}. ${file}${loc}${entry}${imp}`
   }).join('\n')
+}
+
+/** Render the snippet for an import, reverse-mapped to original source when a sourcemap is held. */
+function snippetFor(source: ModuleSource, loc: ImportLocation): ImpoundSnippet {
+  let snippetCode = source.code
+  let snippetLine = loc.line
+  let snippetColumn = loc.column
+
+  if (source.sourceMap) {
+    try {
+      const tracer = new TraceMap(source.sourceMap as ConstructorParameters<typeof TraceMap>[0])
+      const original = originalPositionFor(tracer, { line: loc.line, column: loc.column })
+      if (original.line != null) {
+        snippetLine = original.line
+        /* v8 ignore start -- originalPositionFor always returns column and source when line is non-null */
+        snippetColumn = original.column ?? 0
+        // Prefer original source content from the source map
+        const originalSource = original.source != null ? sourceContentFor(tracer, original.source) : null
+        /* v8 ignore stop */
+        if (originalSource != null) {
+          snippetCode = originalSource
+        }
+        else if (source.originalCode) {
+          snippetCode = source.originalCode
+        }
+      }
+    }
+    catch {
+      // Fall back to transformed code positions
+    }
+  }
+
+  return { text: generateSnippet(snippetCode, snippetLine, snippetColumn), line: snippetLine, column: snippetColumn }
+}
+
+/** Read a combined sourcemap, keeping it only when it carries mappings. */
+function readSourceMap(getCombinedSourcemap: () => unknown): Pick<ModuleSource, 'sourceMap' | 'originalCode'> {
+  try {
+    const map = getCombinedSourcemap() as { mappings?: string, sourcesContent?: (string | null)[] } | undefined
+    if (map?.mappings) {
+      return { sourceMap: map, originalCode: map.sourcesContent?.[0] || undefined }
+    }
+  }
+  catch {
+    // getCombinedSourcemap may throw; fall back to transformed code
+  }
+  return {}
 }
 
 function enrichAndReport(
@@ -387,36 +475,7 @@ function enrichAndReport(
   /* v8 ignore stop */
     const loc = findImportLocation(importerImports, rawId, id, importer, cwd)
     if (loc) {
-      let snippetCode = importerSource.code
-      let snippetLine = loc.line
-      let snippetColumn = loc.column
-
-      // If a source map is available, reverse-map to original source positions
-      if (importerSource.sourceMap) {
-        try {
-          const tracer = new TraceMap(importerSource.sourceMap as ConstructorParameters<typeof TraceMap>[0])
-          const original = originalPositionFor(tracer, { line: loc.line, column: loc.column })
-          if (original.line != null) {
-            snippetLine = original.line
-            /* v8 ignore start -- originalPositionFor always returns column and source when line is non-null */
-            snippetColumn = original.column ?? 0
-            // Prefer original source content from the source map
-            const originalSource = original.source != null ? sourceContentFor(tracer, original.source) : null
-            /* v8 ignore stop */
-            if (originalSource != null) {
-              snippetCode = originalSource
-            }
-            else if (importerSource.originalCode) {
-              snippetCode = importerSource.originalCode
-            }
-          }
-        }
-        catch {
-          // Fall back to transformed code positions
-        }
-      }
-
-      snippet = { text: generateSnippet(snippetCode, snippetLine, snippetColumn), line: snippetLine, column: snippetColumn }
+      snippet = snippetFor(importerSource, loc)
     }
   }
 
@@ -432,12 +491,13 @@ function reportViolation(
   cwd: string | undefined,
   errorFn: (msg: string) => void,
   warnedMessages: Set<string> | undefined,
+  markEntry = true,
 ): void {
   const { id, relativeImporter, options, suggestions } = violation
 
   let message = violation.message
   if (trace.length > 1) {
-    message += `\n\nTrace:\n${formatTrace(trace, cwd)}`
+    message += `\n\nTrace:\n${formatTrace(trace, cwd, markEntry)}`
   }
   if (snippet) {
     message += `\n\nCode:\n${snippet.text}`
@@ -478,20 +538,28 @@ interface NativeModule {
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
-interface NativeGraph {
-  compilation?: {
-    errors?: Error[]
-    modules?: Iterable<NativeModule>
-    moduleGraph?: {
-      getIncomingConnections: (module: NativeModule) => Iterable<{ originModule?: NativeModule | null }>
-    }
-  }
+interface NativeConnection {
+  originModule?: NativeModule | null
+  dependency?: { request?: string } | null
+}
+interface NativeCompilation {
+  errors: Error[]
+  modules: Iterable<NativeModule>
+  moduleGraph: { getIncomingConnections: (module: NativeModule) => Iterable<NativeConnection> }
+  hooks: { finishModules: { tapPromise: (name: string, fn: () => Promise<void>) => void } }
+}
+interface NativeCompiler {
+  hooks: { thisCompilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
+  inputFileSystem?: { readFileSync?: (path: string) => string | { toString: () => string } } | null
 }
 
-/** A bundler graph reached through `getNativeBuildContext`, plus its error channel. */
-interface NativeLazyTarget {
-  graph: LazyGraphContext
-  addError?: (message: string) => void
+/** An import webpack or rspack resolved to the proxy. */
+interface DeniedImport {
+  importer: string
+  module: NativeModule
+  /** The id impound denied, which an alias can make differ from the specifier. */
+  rawId: string
+  specifier: string
 }
 
 let lexerReady = false
@@ -571,61 +639,110 @@ function lazyGraph(
 }
 
 /**
- * Adapt webpack's and rspack's `moduleGraph` to the same shape rollup's `getModuleInfo`
- * gives, so the lazy walk works there too. `originalSource()` is the pre-transform
- * source, so these snippets point at original code rather than transformed.
+ * The file a webpack or rspack module comes from, or the id of a virtual one, undoing the
+ * path unplugin stores it at. The parts of an SFC are modules of their own with the same file.
  */
-function nativeGraphContext(native: NativeGraph | undefined, cwd: string | undefined): NativeLazyTarget | undefined {
-  const compilation = native?.compilation
-  const moduleGraph = compilation?.moduleGraph
-  if (!moduleGraph || !compilation?.modules) {
-    return undefined
+function nativeFile(module: NativeModule | null | undefined): string | undefined {
+  const resource = module?.resource && stripQuery(module.resource)
+  const virtual = resource && NATIVE_VIRTUAL_RE.exec(resource)?.[1]
+  return virtual ? stripQuery(decodeURIComponent(virtual)) : resource
+}
+
+/** Find an import in a file as it was written, which may not be plain JavaScript. */
+function locateInSource(code: string, file: string, specifier: string): { line: number, column: number } | undefined {
+  const loc = lexImports(new Map(), file, code).get(specifier)
+  if (loc) {
+    return loc
+  }
+  const statement = new RegExp(`\\b(?:from|import)\\s*\\(?\\s*(["'])${specifier.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&')}\\1`)
+  const lines = code.split('\n')
+  for (const [index, line] of lines.entries()) {
+    const match = /^\s*(?:\/\/|\*|<!--)/.test(line) ? null : statement.exec(line)
+    if (match) {
+      return { line: index + 1, column: match.index + match[0].length - specifier.length - 1 }
+    }
+  }
+}
+
+/** webpack's and rspack's module graph, by file. */
+function nativeGraph({ moduleGraph, modules }: NativeCompilation, readFile: (file: string) => string | undefined) {
+  const modulesOf = new Map<string, NativeModule[]>()
+  for (const module of modules) {
+    const file = nativeFile(module)
+    if (file) {
+      const existing = modulesOf.get(file)
+      existing ? existing.push(module) : modulesOf.set(file, [module])
+    }
   }
 
-  const byId = new Map<string, NativeModule>()
-  for (const module of compilation.modules) {
-    const resource = module.resource
-    if (!resource) {
+  function* incoming(file: string): Generator<NativeConnection> {
+    /* v8 ignore next -- the walk only reaches files of this compilation */
+    for (const module of modulesOf.get(file) || []) {
+      yield* moduleGraph.getIncomingConnections(module)
+    }
+  }
+
+  /** Where `file` has an import, and the code to show for it. */
+  function locate(file: string, module: NativeModule, specifier: string): { code: string, line: number, column: number, original: boolean } | undefined {
+    const original = readFile(file)
+    const loc = original && locateInSource(original, file, specifier)
+    if (loc) {
+      return { code: original, line: loc.line, column: loc.column, original: true }
+    }
+    // A virtual module, or an import the file does not have because a loader added it
+    const code = module.originalSource?.()?.source()?.toString()
+    const added = code && locateInSource(code, file, specifier)
+    if (added) {
+      return { code, line: added.line, column: added.column, original: original === undefined }
+    }
+  }
+
+  const graph: TraceGraph = {
+    * parents(file) {
+      for (const { originModule } of incoming(file)) {
+        const parent = nativeFile(originModule)
+        if (parent && parent !== file) {
+          yield parent
+        }
+      }
+    },
+    // A connection with no origin is an entry dependency.
+    isEntry: file => [...incoming(file)].some(({ originModule }) => !originModule),
+    importOf(file, next) {
+      for (const { originModule, dependency } of incoming(next)) {
+        /* v8 ignore next -- an import always has a request, other dependency types may not */
+        if (dependency?.request && nativeFile(originModule) === file) {
+          const loc = locate(file, originModule!, dependency.request)
+          return { specifier: dependency.request, ...loc?.original && { line: loc.line, column: loc.column } }
+        }
+      }
+    },
+  }
+  return { graph, locate }
+}
+
+/**
+ * The imports of a compilation that resolve to the proxy. Reading them from the graph finds
+ * those the bundler did not ask impound about: webpack answers from its resolver cache when
+ * a second file in a directory repeats an import, and neither bundler resolves the imports
+ * of a module an incremental build leaves alone.
+ */
+function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: number): Generator<DeniedImport> {
+  for (const proxy of modules) {
+    const match = proxy.resource && NATIVE_PROXY_RE.exec(proxy.resource)
+    if (!match || Number(match[1]) !== instance) {
       continue
     }
-    byId.set(resource, module)
-    if (cwd && isAbsolute(resource)) {
-      byId.set(relative(cwd, resource), module)
+    const rawId = Buffer.from(match[2]!, 'base64url').toString()
+    // One import statement is several connections.
+    const seen = new Set<string>()
+    for (const { originModule, dependency } of moduleGraph.getIncomingConnections(proxy)) {
+      const importer = nativeFile(originModule)
+      if (importer && dependency?.request && originModule !== proxy && !seen.has(importer)) {
+        seen.add(importer)
+        yield { importer, module: originModule!, rawId, specifier: dependency.request }
+      }
     }
-  }
-
-  const errors = compilation.errors
-  return {
-    // Report through the compilation's error channel.
-    addError: errors && ((message: string) => { errors.push(new Error(message)) }),
-    graph: {
-      getModuleInfo(id) {
-        const module = byId.get(id) || byId.get(stripQuery(id))
-        if (!module) {
-          return null
-        }
-        const importers: string[] = []
-        let isEntry = false
-        for (const connection of moduleGraph.getIncomingConnections(module)) {
-        // A connection with no origin is an entry dependency.
-          if (!connection.originModule) {
-            isEntry = true
-            continue
-          }
-          if (connection.originModule.resource) {
-            importers.push(connection.originModule.resource)
-          }
-        }
-        let code: string | undefined
-        try {
-          code = module.originalSource?.()?.source()?.toString()
-        }
-        catch {
-        // A module with no readable source still gets a chain, just no frame.
-        }
-        return { code, importers, isEntry }
-      },
-    },
   }
 }
 
@@ -656,13 +773,174 @@ async function enrichAndReportLazy(
   reportViolation(violation, trace, snippet, cwd, errorFn, violation.warnedMessages)
 }
 
-export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
+/** The slice of a Vite dev environment's module graph the eager path reads. */
+interface DevModuleNode {
+  id: string | null
+  importers: Set<DevModuleNode>
+  importedModules: Set<DevModuleNode>
+  transformResult?: { code: string } | null
+  invalidationState?: { code: string } | 'HARD_INVALIDATED'
+}
+interface DevModuleGraph {
+  getModuleById: (id: string) => DevModuleNode | undefined
+}
+
+/** What a transform leaves behind for a module, so a violation can render its snippet. */
+type DevSource = ModuleSource
+
+/** A Vite dev server keeps a live module graph, which the eager path reads instead of its own. */
+function devModuleGraph(ctx: unknown): DevModuleGraph | undefined {
+  const environment = (ctx as { environment?: { mode?: string, moduleGraph?: DevModuleGraph } } | undefined)?.environment
+  return environment?.mode === 'dev' ? environment.moduleGraph : undefined
+}
+
+/**
+ * Adapt Vite's dev module graph to the shape the lazy walk reads. Vite rewrites a module's
+ * importers on every transform, so the chain follows edits without impound tracking edges,
+ * and a module nothing imports is where the browser or runner started.
+ */
+function devGraphContext(graph: DevModuleGraph, sources: WeakMap<DevModuleNode, DevSource>): LazyGraphContext {
+  return {
+    getModuleInfo(id) {
+      const node = graph.getModuleById(id)
+      /* v8 ignore start -- the walk only reaches ids Vite gave its own importers, and every
+         module on it went through the trace transform */
+      if (!node) {
+        return null
+      }
+      const importers: string[] = []
+      for (const importer of node.importers) {
+        if (importer.id) {
+          importers.push(importer.id)
+        }
+      }
+      return { code: sources.get(node)?.code ?? node.transformResult?.code, importers, isEntry: importers.length === 0 }
+      /* v8 ignore stop */
+    },
+  }
+}
+
+/** Whether the last name in a specifier (`~/a`, `./dir`, `virtual:x`) is also in the module id. */
+function sharesName(specifier: string, id: string): boolean {
+  const name = stripQuery(specifier).replace(/\.\w+$/, '').match(/[\w-]+$/)?.[0]
+  return !!name && stripQuery(id).split(/[^\w-]+/).includes(name)
+}
+
+/**
+ * Map a position in transformed code back to the original source. Without a sourcemap there
+ * is no position to give, since the transformed one can point at an unrelated line.
+ */
+function originalPosition(sourceMap: unknown, line: number, column: number): { line: number, column: number } | undefined {
+  if (!sourceMap) {
+    return
+  }
+  try {
+    const original = originalPositionFor(new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0]), { line, column })
+    /* v8 ignore next 3 -- an import that came from the source is always covered by its map */
+    if (original.line == null) {
+      return
+    }
+    return { line: original.line, column: original.column }
+  }
+  /* v8 ignore next 3 -- Vite has already combined the map, so it parses */
+  catch {
+    // Leave the step unlocated
+  }
+}
+
+/**
+ * Vite records resolved imports in source order. When that order still matches the
+ * transform snapshot, use it to recover the original specifier of an alias or virtual
+ * edge. A post-transform addition makes the counts differ, so leave that edge unlocated.
+ * An addition can also make up for an import Vite leaves out, such as a second specifier
+ * for the same module, so the names have to agree as well.
+ */
+function devTraceGraph(
+  context: LazyGraphContext,
+  graph: DevModuleGraph,
+  sources: WeakMap<DevModuleNode, DevSource>,
+  cwd: string | undefined,
+  cache: Map<string, Map<string, ImportLocation>>,
+): TraceGraph {
+  const base = lazyGraph(context, cwd, cache)
+
+  function importByOrder(node: DevModuleNode, file: string, next: string) {
+    const code = context.getModuleInfo(file)?.code
+    /* v8 ignore next 3 -- an importer edge normally has transformed code */
+    if (!code) {
+      return
+    }
+    const imports = [...lexImports(cache, file, code)]
+    const resolved = [...node.importedModules]
+    if (imports.length !== resolved.length) {
+      return
+    }
+    const match = imports[resolved.findIndex(module => module.id === next)]
+    if (match && sharesName(match[0], next)) {
+      return { specifier: match[0], line: match[1].line, column: match[1].column }
+    }
+  }
+
+  return {
+    ...base,
+    importOf(file, next) {
+      const node = graph.getModuleById(file)
+      // The graph can still contain an old edge until Vite transforms a changed
+      // importer again. Its previous source must not supply a location for it.
+      if (!node || node.invalidationState === 'HARD_INVALIDATED') {
+        return
+      }
+      const edge = base.importOf(file, next) ?? importByOrder(node, file, next)
+      return edge && {
+        specifier: edge.specifier,
+        ...originalPosition(sources.get(node)?.sourceMap, edge.line!, edge.column!),
+      }
+    },
+  }
+}
+
+/**
+ * Report a violation against Vite's dev graph. Synchronous, so `error: true` still fails the
+ * request. The lexer is ready by now: the importer's transform awaited it.
+ */
+function enrichAndReportDev(
+  graph: DevModuleGraph,
+  sources: WeakMap<DevModuleNode, DevSource>,
+  source: DevSource,
+  violation: PendingViolation,
+  maxTraceDepth: number,
+  cwd: string | undefined,
+): void {
+  const cache = new Map<string, Map<string, ImportLocation>>()
+  const context = devGraphContext(graph, sources)
+  const trace = buildTrace(devTraceGraph(context, graph, sources, cwd, cache), violation.importer, maxTraceDepth, true)
+
+  let snippet: ImpoundSnippet | undefined
+  const imports = lexImports(cache, violation.importer, source.code)
+  const loc = findImportLocation(imports, violation.rawId, violation.id, violation.importer, cwd)
+    ?? findUniqueAliasedImport(imports, violation.rawId, violation.id)
+  if (loc) {
+    snippet = snippetFor(source, loc)
+  }
+
+  // Only the lazy path leaves errorFn unset.
+  reportViolation(violation, trace, snippet, cwd, violation.errorFn!, violation.warnedMessages, context.getModuleInfo(trace[0]!.file)?.isEntry === true)
+}
+
+let instances = 0
+
+export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta) => {
   const matchers = 'matchers' in globalOptions ? globalOptions.matchers : [globalOptions]
   // 'eager' collects the graph during transform, 'lazy' reads the bundler's at buildEnd.
-  const traceMode: 'off' | 'eager' | 'lazy' = globalOptions.trace === 'lazy'
+  // webpack and rspack have their graph ready on every build, in watch mode too, so both
+  // modes read it there.
+  const nativeBuilder = meta.framework === 'webpack' || meta.framework === 'rspack'
+  const traceMode: 'off' | 'eager' | 'lazy' = globalOptions.trace === 'lazy' || (nativeBuilder && globalOptions.trace === true)
     ? 'lazy'
     : globalOptions.trace === true ? 'eager' : 'off'
   const traceEnabled = traceMode !== 'off'
+  const nativeTrace = traceEnabled && nativeBuilder
+  const instance = instances++
   const maxTraceDepth = globalOptions.maxTraceDepth ?? 20
 
   const moduleImports = new Map<string, Map<string, ImportLocation>>()
@@ -677,6 +955,9 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
   // Keys already held, so a dev server resolving the same import on every reload does not
   // accumulate violations that would all collapse to one message at report time.
   const heldMessages = new Set<string>()
+  // On a Vite dev server, each module's latest transform output, tied to Vite's own graph
+  // node so a re-transform replaces it and a dropped module takes it with it.
+  const devSources = new WeakMap<DevModuleNode, DevSource>()
 
   const cwd = globalOptions.cwd
 
@@ -754,20 +1035,21 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
     name: 'impound',
     enforce: 'pre' as const,
     // Reports any violation still held once the build's graph is complete.
-    ...(traceEnabled ? { buildEnd: reportHeldViolations } : {}),
+    ...(nativeTrace ? { webpack: reportNativeViolations, rspack: reportNativeViolations } : traceEnabled ? { buildEnd: reportHeldViolations } : {}),
     load: {
       filter: { id: PROXY_ID_RE },
       handler(id: string) {
-        if (id === PROXY_ID) {
+        if (PROXY_ID_RE.test(id)) {
           // Named imports from the proxy would fail the bundler's export check, and that
-          // error names `impound:proxy` instead of the offending import. Rollup only:
-          // rolldown, webpack, rspack and esbuild ignore `syntheticNamedExports`.
-          return { code: PROXY_CODE, syntheticNamedExports: 'default' } as unknown as string
+          // error names `impound:proxy` instead of the offending import. Rollup avoids it
+          // with `syntheticNamedExports`, webpack and rspack when the proxy is CommonJS.
+          // rolldown and esbuild have neither.
+          return { code: nativeTrace ? NATIVE_PROXY_CODE : PROXY_CODE, syntheticNamedExports: 'default' } as unknown as string
         }
       },
     },
     resolveId(this: UnpluginBuildContext & UnpluginContext, id: string, importer: string | undefined, resolveOptions?: { isEntry?: boolean }) {
-      if (id === PROXY_ID) {
+      if (PROXY_ID_RE.test(id)) {
         return id
       }
       if (!importer) {
@@ -783,10 +1065,12 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
       let resolvedId: string | undefined
       let relativeId: string | undefined
       let relativeImporter: string | undefined
+      const devGraph = traceMode === 'eager' ? devModuleGraph(this) : undefined
 
       // The backwards walk crosses ancestors that no matcher includes, so every edge
-      // is recorded and not only those from included importers.
-      if (traceMode === 'eager') {
+      // is recorded and not only those from included importers. A dev server's own
+      // graph already has them.
+      if (traceMode === 'eager' && !devGraph) {
         resolvedId = RELATIVE_IMPORT_RE.test(rawId)
           ? join(stripQuery(importer), '..', rawId)
           : rawId
@@ -857,7 +1141,12 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
                 warnedMessages,
               }
 
-              if (traceMode === 'eager' && moduleImports.has(importer)) {
+              const devNode = devGraph?.getModuleById(importer)
+              const devSource = devNode && devSources.get(devNode)
+              if (devGraph && devSource) {
+                enrichAndReportDev(devGraph, devSources, devSource, violation, maxTraceDepth, cwd)
+              }
+              else if (!devGraph && traceMode === 'eager' && moduleImports.has(importer)) {
                 enrichAndReport(violation, moduleImports, moduleSources, getEagerGraph(), maxTraceDepth, cwd, warnedMessages)
               }
               else {
@@ -885,7 +1174,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         }
 
         if (matched) {
-          return PROXY_ID
+          // The id carries what was denied, for `deniedImports` to read back from the graph.
+          return nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
         }
       }
     },
@@ -906,19 +1196,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
 
         // The combined source map is what lets snippets point at original source.
         if (tracked && getCombinedSourcemap) {
-          try {
-            const map = getCombinedSourcemap() as { mappings?: string, sourcesContent?: (string | null)[] } | undefined
-            if (map?.mappings) {
-              sourceMap = map
-              const sourcesContent = map.sourcesContent
-              if (sourcesContent?.length && sourcesContent[0]) {
-                originalCode = sourcesContent[0]
-              }
-            }
-          }
-          catch {
-            // getCombinedSourcemap may throw; fall back to transformed code
-          }
+          ({ sourceMap, originalCode } = readSourceMap(getCombinedSourcemap))
         }
       }
       catch {
@@ -970,20 +1248,50 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
       }
     }
 
-    function traceTransform(code: string, id: string, getCombinedSourcemap?: () => unknown): Promise<void> | undefined {
+    /**
+     * On a dev server, parse imports only for violations. A matched module's sourcemap
+     * must be read now, before later plugins add their maps to this transform context.
+     */
+    function rememberDevModule(graph: DevModuleGraph, code: string, id: string, getCombinedSourcemap?: () => unknown): void {
+      const node = graph.getModuleById(id)
+      // bundledDev has no node here; its pending violations are reported at buildEnd.
+      if (!node) {
+        return
+      }
+      // Only an included module can be a violation's importer, so only it needs a sourcemap.
+      const source: DevSource = { code }
+      if (includedByAny(id) && getCombinedSourcemap) {
+        Object.assign(source, readSourceMap(getCombinedSourcemap))
+      }
+      devSources.set(node, source)
+
+      // Resolved before its transform, e.g. by the dependency scanner.
+      const pending = pendingViolations.get(id)
+      if (pending) {
+        pendingViolations.delete(id)
+        for (const violation of pending) {
+          enrichAndReportDev(graph, devSources, source, violation, maxTraceDepth, cwd)
+        }
+      }
+    }
+
+    function traceTransform(code: string, id: string, getCombinedSourcemap?: () => unknown, devGraph?: DevModuleGraph): Promise<void> | undefined {
       if (BINARY_ASSET_RE.test(id))
         return
 
+      const record = devGraph
+        ? () => rememberDevModule(devGraph, code, id, getCombinedSourcemap)
+        : () => registerModule(code, id, getCombinedSourcemap)
       const pending = whenLexerReady()
       if (pending) {
-        return pending.then(() => registerModule(code, id, getCombinedSourcemap))
+        return pending.then(record)
       }
-      registerModule(code, id, getCombinedSourcemap)
+      record()
     }
 
     const transformWithSourceMap = {
       transform(this: { getCombinedSourcemap?: () => SourceMap }, code: string, id: string) {
-        return traceTransform(code, id, this.getCombinedSourcemap?.bind(this))
+        return traceTransform(code, id, this.getCombinedSourcemap?.bind(this), devModuleGraph(this))
       },
     }
 
@@ -1026,13 +1334,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
     // `getModuleInfo` and `error` are not part of unplugin's build context, but the
     // underlying context supplies both on rollup, vite and rolldown.
     const ctx = this as UnpluginBuildContext & Partial<LazyGraphContext> & { error?: (msg: string) => never }
-    // webpack and rspack keep the same information on `compilation.moduleGraph`.
-    const native = typeof ctx.getModuleInfo === 'function'
-      ? undefined
-      : nativeGraphContext(ctx.getNativeBuildContext?.() as NativeGraph | undefined, cwd)
-    const graph: LazyGraphContext | undefined = typeof ctx.getModuleInfo === 'function'
-      ? ctx as LazyGraphContext
-      : native?.graph
+    const graph = typeof ctx.getModuleInfo === 'function' ? ctx as LazyGraphContext : undefined
     // Violations cluster in the same files, so their chains overlap.
     const cache = new Map<string, Map<string, ImportLocation>>()
 
@@ -1041,7 +1343,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         ? console.error
         : typeof ctx.error === 'function'
           ? ctx.error.bind(ctx)
-          : native?.addError || ((msg: string) => { throw new Error(msg) })
+          : (msg: string) => { throw new Error(msg) }
 
       if (graph) {
         await enrichAndReportLazy(graph, violation, maxTraceDepth, cwd, errorFn, cache)
@@ -1051,6 +1353,52 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         reportViolation(violation, [{ file: violation.relativeImporter }], undefined, cwd, errorFn, violation.warnedMessages)
       }
     }
+  }
+
+  /** Report from webpack's and rspack's graph, before they concatenate modules in it. */
+  function reportNativeViolations(compiler: unknown): void {
+    const { hooks, inputFileSystem } = compiler as NativeCompiler
+    hooks.thisCompilation.tap('impound', (compilation) => {
+      compilation.hooks.finishModules.tapPromise('impound', async () => {
+        const denied = [...deniedImports(compilation, instance)]
+        if (denied.length === 0) {
+          return
+        }
+        await whenLexerReady()
+
+        const files = new Map<string, string | undefined>()
+        const { graph, locate } = nativeGraph(compilation, (file) => {
+          if (!files.has(file)) {
+            let code: string | undefined
+            try {
+              code = inputFileSystem?.readFileSync?.(file).toString()
+            }
+            catch {
+              // A virtual module
+            }
+            files.set(file, code)
+          }
+          return files.get(file)
+        })
+        const check = plugins[0]!.resolveId as (rawId: string, importer: string) => void
+
+        for (const { importer, module, rawId, specifier } of denied) {
+          // Matching the import again holds its violations.
+          pendingViolations.clear()
+          heldMessages.clear()
+          check(rawId, importer)
+
+          const loc = locate(importer, module, specifier)
+          const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
+          const trace = buildTrace(graph, importer, maxTraceDepth)
+          for (const violation of [...pendingViolations.values()].flat()) {
+            const errorFn = violation.useConsoleError ? console.error : (message: string) => void compilation.errors.push(new Error(message))
+            reportViolation(violation, trace, snippet, cwd, errorFn, violation.warnedMessages)
+          }
+        }
+        pendingViolations.clear()
+      })
+    })
   }
 
   return plugins
