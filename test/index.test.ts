@@ -1215,6 +1215,15 @@ describe('virtual modules', () => {
     }
   })
 
+  it('reaches the rspack compiler of rsbuild through its config', () => {
+    const raw = ImpoundPlugin.raw({ trace: true, patterns: [['secret.js']] }, { framework: 'rsbuild', versions: {} } as any)
+    const plugin = (Array.isArray(raw) ? raw : [raw]).find(p => p.name === 'impound') as any
+    const pushed: any[] = []
+    plugin.rsbuild.setup({ modifyRspackConfig: (fn: (config: any) => void) => fn({ plugins: pushed }) })
+    expect(pushed).toHaveLength(1)
+    expect(typeof pushed[0].apply).toBe('function')
+  })
+
   it('does not remove null bytes inside an importer id', async () => {
     const raw = ImpoundPlugin.raw({ patterns: [['secret.js']] }, { framework: 'rollup', versions: {} })
     const plugin = (Array.isArray(raw) ? raw : [raw]).find(p => p.name === 'impound') as any
