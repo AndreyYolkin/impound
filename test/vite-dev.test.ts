@@ -165,6 +165,42 @@ describe('trace mode on a vite dev server', () => {
     expect(chain(violations.at(-1))).toEqual(['e.js', 'a.js', 'b.js'])
   })
 
+  it('follows imports Vite requests before it records their importer', async () => {
+    let report: (info: ImpoundViolationInfo) => void
+    const reported = new Promise<ImpoundViolationInfo>((resolve) => {
+      report = resolve
+    })
+    // Vite records the imports of a file once all of them are resolved.
+    const slow: Plugin = {
+      name: 'slow',
+      enforce: 'pre',
+      async resolveId(id) {
+        if (id.includes('slow')) {
+          await reported
+        }
+      },
+    }
+    const virtual: Plugin = {
+      name: 'virtual',
+      resolveId: id => id === 'virtual:b' ? '\0virtual:b' : undefined,
+      load: id => id === '\0virtual:b' ? 'import "@/c"\nimport "/src/slow-b.js"' : undefined,
+    }
+    const { load } = await devServer({
+      'src/e.js': 'import "./a"\nimport "./slow-e.js"\n',
+      'src/a.js': '\nimport "virtual:b"\nimport "./slow-a.js"\n',
+      'src/c.js': 'import "./secret.js"\n',
+      'src/slow-a.js': '',
+      'src/slow-b.js': '',
+      'src/slow-e.js': '',
+      'src/secret.js': '',
+    }, { onViolation: info => report(info) }, [slow, virtual], true)
+    await load('/src/e.js')
+
+    const { trace, message } = await reported
+    expect(trace?.map(step => [step.import, step.line])).toEqual([['./a', 1], ['virtual:b', 2], ['@/c', 1], [undefined, undefined]])
+    expect(message).toContain('src/e.js:1:8 (entry)')
+  })
+
   it('keeps a chain after an entry becomes part of an import cycle', async () => {
     const { violations, load, edit } = await devServer({
       'main.js': 'import \'./router.js\'\nexport const app = {}\n',
@@ -343,8 +379,8 @@ describe('trace mode on a vite dev server', () => {
   it('gives no position to a virtual import when a later plugin adds an import', async () => {
     const virtual: Plugin = {
       name: 'virtual',
-      resolveId: id => id === 'virtual:b' ? '\0virtual:b' : undefined,
-      load: id => id === '\0virtual:b' ? 'import "/src/secret.js"' : undefined,
+      resolveId: id => id === 'virtual:b' ? '\0module/b' : undefined,
+      load: id => id === '\0module/b' ? 'import "/src/secret.js"' : undefined,
     }
     const { violations, load } = await devServer({
       'src/e.js': 'import "virtual:b"\n',
@@ -353,7 +389,7 @@ describe('trace mode on a vite dev server', () => {
     }, {}, [virtual, append('e.js', 'import "./helper.js"')])
     await load('/src/e.js', 'virtual:b')
 
-    expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js') }, { file: '\0virtual:b' }])
+    expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js') }, { file: '\0module/b' }])
   })
 
   it('gives no position when an import could load two modules of a file', async () => {

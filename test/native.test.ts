@@ -170,6 +170,28 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     expect(violations[0]!.snippet).toMatchObject({ line: 3, column: 8, text: expect.stringContaining('> 3 | import "./secret.js"') })
   })
 
+  it('does not take an import in a comment for the real one', async () => {
+    const { chain } = await build(name, {
+      'entry.js': 'import "./a.js"\n',
+      'a.js': [
+        '<!-- import "./b.js" -->',
+        '<script>',
+        'const pages = glob("./pages/*")',
+        '// import "./b.js"',
+        '/*',
+        'import "./b.js"',
+        '*/',
+        'import "./b.js"',
+        '</script>',
+      ].join('\n'),
+      'b.js': 'import "./secret.js"\n',
+      'secret.js': '',
+      'script.cjs': 'module.exports = code => code.split("\\n").filter(line => line.startsWith("import")).join("\\n")',
+    }, {}, root => ({ module: { rules: [{ test: /a\.js$/, use: [join(root, 'script.cjs')] }] } }))
+
+    expect(chain()).toEqual(['entry.js:1:8', 'a.js:8:8', 'b.js'])
+  })
+
   it('gives no position for an import a loader adds', async () => {
     const { chain, violations } = await build(name, {
       'entry.js': 'export {}\n',
