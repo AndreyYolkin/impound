@@ -517,6 +517,22 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
       expect(errors.filter(error => error.sources)).toHaveLength(1)
     })
 
+    it('keep the fields of a child compilation error', async () => {
+      const { stats } = await build(name, {
+        'entry.js': 'console.log(1)\n',
+        'tpl.js': 'import { foo } from "./secret.js"\n',
+        'secret.js': '',
+      }, { ...options, error: true }, root => ({ plugins: [childCompiler(root)] }))
+
+      const [error] = stats().toJson({ all: false, errors: true }).errors!
+      expect(error).toMatchObject({
+        name: 'ImpoundError',
+        message: 'Denied [importing `secret.js` from `tpl.js`]',
+        fix: 'Use something else',
+        sources: [expect.stringContaining('tpl.js')],
+      })
+    })
+
     it('give no line for an import a loader adds', async () => {
       const { stats } = await build(name, {
         'entry.js': 'console.log(1)\n',

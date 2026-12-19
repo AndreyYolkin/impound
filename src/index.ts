@@ -1665,11 +1665,17 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     }
   }
 
+  /**
+   * Structured errors by stack, for `exposeInStats`. It belongs to the instance, not to one
+   * compilation: a child compilation's error is forwarded to its parent, whose stats must
+   * still find the fields.
+   */
+  const structured = new Map<string, Error>()
+
   /** Report from webpack's and rspack's graph, before they concatenate modules in it. */
   function reportNativeViolations(compiler: unknown): void {
     const { hooks, inputFileSystem } = compiler as NativeCompiler
     hooks.compilation.tap('impound', (compilation) => {
-      const structured = new Map<string, Error>()
       if (structuredErrors) {
         exposeInStats(compilation, structured)
       }
