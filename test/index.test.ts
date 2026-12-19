@@ -1240,6 +1240,7 @@ describe('reporting when the build is already failing', () => {
   }
   const ctx = (error: (msg: string) => void) => ({
     error,
+    resolve: async (id: string) => ({ id }),
     getModuleInfo: (id: string) => ({
       code: id === 'middle.js' ? 'import secret from "secret"' : 'import middle from "middle.js"',
       importers: id === 'middle.js' ? ['entry.js'] : [],
@@ -1339,7 +1340,11 @@ describe('trace mode (lazy) graph walking', () => {
   const walk = async (graph: Record<string, { code?: string, importers?: string[], dynamicImporters?: string[], isEntry?: boolean }>, importer: string) => {
     const plugin = lazyPlugin()
     const error = vi.fn()
-    const ctx = { error, getModuleInfo: (id: string) => graph[id] ?? null }
+    const ctx = {
+      error,
+      resolve: async (id: string) => ({ id: id.replace('./', '') }),
+      getModuleInfo: (id: string) => graph[id] ?? null,
+    }
     await (plugin as any).resolveId.call(ctx, 'secret', importer)
     await (plugin as any).buildEnd.call(ctx)
     return error.mock.calls[0]?.[0] as string | undefined
@@ -1448,6 +1453,7 @@ describe('trace mode (lazy) graph walking', () => {
     }
     const ctx = {
       error,
+      resolve: async (id: string) => ({ id }),
       getModuleInfo: (id: string) => {
         reads++
         return graph[id] ?? null
@@ -1618,7 +1624,7 @@ describe('trace mode (lazy)', () => {
     for (let i = 0; i < 3; i++) {
       await (impoundPlugin as any).resolveId.call({ error: () => {} }, 'secret', 'middle.js')
     }
-    await (impoundPlugin as any).buildEnd.call({ getModuleInfo: () => null })
+    await (impoundPlugin as any).buildEnd.call({ resolve: async (id: string) => ({ id }), getModuleInfo: () => null })
 
     expect(onViolation).toHaveBeenCalledTimes(1)
     errorSpy.mockRestore()
@@ -1643,7 +1649,7 @@ describe('trace mode (lazy)', () => {
     const impoundPlugin = pluginArray.find(plugin => plugin.name === 'impound')!
     const error = vi.fn()
     // A bundler-generated importer: it holds the resolved import, but no source for it.
-    const ctx = { error, getModuleInfo: () => ({ code: 'export default 1', isEntry: true }) }
+    const ctx = { error, resolve: async (id: string) => ({ id }), getModuleInfo: () => ({ code: 'export default 1', isEntry: true }) }
 
     await (impoundPlugin as any).resolveId.call(ctx, 'secret', 'middle.js')
     await (impoundPlugin as any).buildEnd.call(ctx)

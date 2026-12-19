@@ -510,9 +510,12 @@ interface ResolveOptions {
   custom?: { impound?: { locate: boolean } }
 }
 
-interface LazyGraphContext {
+interface ModuleInfoContext {
   getModuleInfo: (id: string) => LazyModuleInfo | null | undefined
-  resolve?: (specifier: string, importer: string, options: ResolveOptions & { skipSelf: boolean }) => Promise<{ id: string } | null>
+}
+
+interface LazyGraphContext extends ModuleInfoContext {
+  resolve: (specifier: string, importer: string, options: ResolveOptions & { skipSelf: boolean }) => Promise<{ id: string } | null>
   fs?: { readFile: (path: string, options: { encoding: 'utf8' }) => Promise<string> }
 }
 
@@ -575,31 +578,13 @@ function lexImports(cache: Map<string, Map<string, ImportLocation>>, id: string,
 }
 
 /** Read the bundler's own graph, for `trace: 'lazy'`. Only modules on a chain are lexed. */
-function lazyGraph(
-  ctx: LazyGraphContext,
-  cwd: string | undefined,
-  cache: Map<string, Map<string, ImportLocation>>,
-): TraceGraph {
+function lazyGraph(ctx: ModuleInfoContext): Omit<TraceGraph, 'importOf'> {
   return {
     parents(id) {
       const info = ctx.getModuleInfo(id)
       return [...info?.importers || [], ...info?.dynamicImporters || []]
     },
     isEntry: id => ctx.getModuleInfo(id)?.isEntry === true,
-    importOf(file, next) {
-      const code = ctx.getModuleInfo(file)?.code
-      if (!code) {
-        return
-      }
-      const nextRelative = isAbsolute(next) && cwd ? relative(cwd, next) : next
-      for (const [specifier, loc] of lexImports(cache, file, code)) {
-        const resolved = RELATIVE_IMPORT_RE.test(specifier) ? join(stripQuery(file), '..', specifier) : specifier
-        // The suffix match needs a path boundary, or `./data.js` matches `a.js`.
-        if (resolved === next || resolved === nextRelative || specifier === nextRelative || specifier.endsWith(`/${nextRelative}`)) {
-          return { specifier, line: loc.line, column: loc.column }
-        }
-      }
-    },
   }
 }
 
@@ -744,7 +729,7 @@ async function findSpecifier(ctx: LazyGraphContext, imports: Map<string, ImportL
 
 async function resolveId(ctx: LazyGraphContext, specifier: string, importer: string): Promise<string | undefined> {
   try {
-    return (await ctx.resolve!(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }))?.id
+    return (await ctx.resolve(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }))?.id
   }
   catch {
     // Another plugin refuses the import
@@ -770,47 +755,35 @@ async function enrichAndReportLazy(
     return locateImport(cache, id, specifier, original, () => codeOf(id))
   }
 
-  const graph = lazyGraph(ctx, cwd, cache)
-  let trace: ImpoundTraceStep[]
-  let snippet: ImpoundSnippet | undefined
-
-  if (ctx.resolve) {
-    trace = []
-    const chain = buildTrace({ ...graph, importOf: () => undefined }, importer, maxTraceDepth)
-    for (const [index, { file }] of chain.entries()) {
-      const next = chain[index + 1]?.file
-      const previous = chain[index - 1]?.file
-      // The script of an SFC can be a module of its own, imported by the one for the file.
-      if (next && stripQuery(next) === stripQuery(file)) {
-        continue
-      }
-      const step: ImpoundTraceStep = { file: previous && stripQuery(previous) === stripQuery(file) ? stripQuery(file) : file }
-      const specifier = next && await findSpecifier(ctx, importsOf(file), file, next)
-      if (specifier) {
-        const loc = await locate(file, specifier)
-        Object.assign(step, { import: specifier }, loc?.original && { line: loc.line, column: loc.column })
-      }
-      trace.push(step)
+  const trace: ImpoundTraceStep[] = []
+  const chain = buildTrace({ ...lazyGraph(ctx), importOf: () => undefined }, importer, maxTraceDepth)
+  for (const [index, { file }] of chain.entries()) {
+    const next = chain[index + 1]?.file
+    const previous = chain[index - 1]?.file
+    // The script of an SFC can be a module of its own, imported by the one for the file.
+    if (next && stripQuery(next) === stripQuery(file)) {
+      continue
     }
-
-    const imports = importsOf(importer)
-    let specifier: string | undefined = rawId
-    if (!imports.has(rawId)) {
-      // Vite resolves an alias before impound sees the import.
-      const target = await resolveId(ctx, rawId, importer)
-      specifier = await findSpecifier(ctx, imports, importer, target)
+    const step: ImpoundTraceStep = { file: previous && stripQuery(previous) === stripQuery(file) ? stripQuery(file) : file }
+    const specifier = next && await findSpecifier(ctx, importsOf(file), file, next)
+    if (specifier) {
+      const loc = await locate(file, specifier)
+      Object.assign(step, { import: specifier }, loc?.original && { line: loc.line, column: loc.column })
     }
-    const loc = specifier ? await locate(importer, specifier) : undefined
-    if (loc) {
-      snippet = { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
-    }
+    trace.push(step)
   }
-  else {
-    trace = buildTrace(graph, importer, maxTraceDepth)
-    const loc = findImportLocation(importsOf(importer), rawId, violation.id, importer, cwd)
-    if (loc) {
-      snippet = { text: generateSnippet(codeOf(importer)!, loc.line, loc.column), line: loc.line, column: loc.column }
-    }
+
+  const imports = importsOf(importer)
+  let specifier: string | undefined = rawId
+  if (!imports.has(rawId)) {
+    // Vite resolves an alias before impound sees the import.
+    const target = await resolveId(ctx, rawId, importer)
+    specifier = await findSpecifier(ctx, imports, importer, target)
+  }
+  let snippet: ImpoundSnippet | undefined
+  const loc = specifier ? await locate(importer, specifier) : undefined
+  if (loc) {
+    snippet = { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
   }
 
   reportViolation(violation, trace, snippet, cwd, errorFn, violation.warnedMessages)
@@ -855,7 +828,7 @@ function withoutAlias(environment: DevEnvironment, specifier: string): string {
  * importers on every transform, so the chain follows edits without impound tracking edges,
  * and a module nothing imports is where the browser or runner started.
  */
-function devGraphContext(graph: DevModuleGraph, sources: WeakMap<DevModuleNode, DevSource>): LazyGraphContext {
+function devGraphContext(graph: DevModuleGraph, sources: WeakMap<DevModuleNode, DevSource>): ModuleInfoContext {
   return {
     getModuleInfo(id) {
       const node = graph.getModuleById(id)
@@ -911,10 +884,9 @@ function originalPosition(sourceMap: unknown, line: number, column: number): { l
 
 /** Vite's dev graph, with the import behind each edge. */
 function devTraceGraph(
-  context: LazyGraphContext,
+  context: ModuleInfoContext,
   environment: DevEnvironment,
   sources: WeakMap<DevModuleNode, DevSource>,
-  cwd: string | undefined,
   cache: Map<string, Map<string, ImportLocation>>,
 ): TraceGraph {
   function findImport(node: DevModuleNode, file: string, next: string): [string, ImportLocation] | undefined {
@@ -948,7 +920,7 @@ function devTraceGraph(
   }
 
   return {
-    ...lazyGraph(context, cwd, cache),
+    ...lazyGraph(context),
     importOf(file, next) {
       const node = environment.moduleGraph.getModuleById(file)
       // The graph can still contain an old edge until Vite transforms a changed
@@ -978,7 +950,7 @@ function enrichAndReportDev(
 ): void {
   const cache = new Map<string, Map<string, ImportLocation>>()
   const context = devGraphContext(environment.moduleGraph, sources)
-  const trace = buildTrace(devTraceGraph(context, environment, sources, cwd, cache), violation.importer, maxTraceDepth, true)
+  const trace = buildTrace(devTraceGraph(context, environment, sources, cache), violation.importer, maxTraceDepth, true)
 
   let snippet: ImpoundSnippet | undefined
   const imports = lexImports(cache, violation.importer, source.code)
