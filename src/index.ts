@@ -256,31 +256,6 @@ function findImportLocation(
   }
 }
 
-/**
- * Vite's alias plugin can replace the specifier before impound sees it. Match the path
- * after an alias prefix against the resolved target, and use only a unique match.
- */
-function findUniqueAliasedImport(imports: Map<string, ImportLocation>, rawId: string, id: string): ImportLocation | undefined {
-  if (!isAbsolute(rawId)) {
-    return
-  }
-  const target = `/${stripQuery(id).replace(/\.[^/.]+$/, '')}`
-  let match: ImportLocation | undefined
-  for (const [specifier, loc] of imports) {
-    if (RELATIVE_IMPORT_RE.test(specifier) || isAbsolute(specifier)) {
-      continue
-    }
-    const path = stripQuery(specifier).replace(/\.[^/.]+$/, '').split('/').slice(1).join('/')
-    if (target.endsWith(`/${path}`)) {
-      if (match) {
-        return
-      }
-      match = loc
-    }
-  }
-  return match
-}
-
 /** The graph accessors a backwards walk needs, whoever is supplying the graph. */
 interface TraceGraph {
   parents: (id: string) => Iterable<string>
@@ -852,14 +827,27 @@ interface DevModuleNode {
 interface DevModuleGraph {
   getModuleById: (id: string) => DevModuleNode | undefined
 }
+interface DevEnvironment {
+  mode?: string
+  moduleGraph: DevModuleGraph
+  config: { resolve: { alias: { find: string | RegExp, replacement: string }[] } }
+}
 
 /** What a transform leaves behind for a module, so a violation can render its snippet. */
 type DevSource = ModuleSource
 
 /** A Vite dev server keeps a live module graph, which the eager path reads instead of its own. */
-function devModuleGraph(ctx: unknown): DevModuleGraph | undefined {
-  const environment = (ctx as { environment?: { mode?: string, moduleGraph?: DevModuleGraph } } | undefined)?.environment
-  return environment?.mode === 'dev' ? environment.moduleGraph : undefined
+function devEnvironment(ctx: unknown): DevEnvironment | undefined {
+  const environment = (ctx as { environment?: DevEnvironment } | undefined)?.environment
+  return environment?.mode === 'dev' && environment.moduleGraph ? environment : undefined
+}
+
+/** Replace an alias as Vite does, before impound sees the import. */
+function withoutAlias(environment: DevEnvironment, specifier: string): string {
+  const alias = environment.config.resolve.alias.find(({ find }) => typeof find === 'string'
+    ? specifier === find || specifier.startsWith(`${find}/`)
+    : find.test(specifier))
+  return alias ? specifier.replace(alias.find, alias.replacement) : specifier
 }
 
 /**
@@ -886,6 +874,11 @@ function devGraphContext(graph: DevModuleGraph, sources: WeakMap<DevModuleNode, 
       /* v8 ignore stop */
     },
   }
+}
+
+/** Whether `path` can load a module: as it is, without its extension or as a directory. */
+function canLoad(path: string, id: string): boolean {
+  return path === id || (id.startsWith(path) && /^(?:\/index)?\.\w+$/.test(stripQuery(id).slice(path.length)))
 }
 
 /** Whether the last name in a specifier (`~/a`, `./dir`, `virtual:x`) is also in the module id. */
@@ -916,53 +909,57 @@ function originalPosition(sourceMap: unknown, line: number, column: number): { l
   }
 }
 
-/**
- * Vite records resolved imports in source order. When that order still matches the
- * transform snapshot, use it to recover the original specifier of an alias or virtual
- * edge. A post-transform addition makes the counts differ, so leave that edge unlocated.
- * An addition can also make up for an import Vite leaves out, such as a second specifier
- * for the same module, so the names have to agree as well.
- */
+/** Vite's dev graph, with the import behind each edge. */
 function devTraceGraph(
   context: LazyGraphContext,
-  graph: DevModuleGraph,
+  environment: DevEnvironment,
   sources: WeakMap<DevModuleNode, DevSource>,
   cwd: string | undefined,
   cache: Map<string, Map<string, ImportLocation>>,
 ): TraceGraph {
-  const base = lazyGraph(context, cwd, cache)
-
-  function importByOrder(node: DevModuleNode, file: string, next: string) {
+  function findImport(node: DevModuleNode, file: string, next: string): [string, ImportLocation] | undefined {
     const code = context.getModuleInfo(file)?.code
     /* v8 ignore next 3 -- an importer edge normally has transformed code */
     if (!code) {
       return
     }
     const imports = [...lexImports(cache, file, code)]
-    const resolved = [...node.importedModules]
-    if (imports.length !== resolved.length) {
-      return
+    const modules = [...node.importedModules]
+
+    // The path of an import, unless it can load another module of this file as well.
+    const byPath = imports.find(([specifier]) => {
+      const path = withoutAlias(environment, specifier)
+      const resolved = RELATIVE_IMPORT_RE.test(path) ? join(stripQuery(file), '..', path) : path
+      return resolved === next
+        || (canLoad(resolved, next) && modules.every(({ id }) => id === next || !id || !canLoad(resolved, id)))
+    })
+    if (byPath) {
+      return byPath
     }
-    const match = imports[resolved.findIndex(module => module.id === next)]
-    if (match && sharesName(match[0], next)) {
-      return { specifier: match[0], line: match[1].line, column: match[1].column }
+
+    // Vite records imports in source order, which finds the ones it resolves in another way,
+    // such as a virtual module. An import it leaves out or that a later plugin adds shifts
+    // that order, so the name has to point to the same import, and to no other.
+    const byName = imports.filter(([specifier]) => sharesName(specifier, next))
+    const byOrder = imports.length === modules.length && imports[modules.findIndex(module => module.id === next)]
+    if (byName.length === 1 && byName[0] === byOrder) {
+      return byOrder
     }
   }
 
   return {
-    ...base,
+    ...lazyGraph(context, cwd, cache),
     importOf(file, next) {
-      const node = graph.getModuleById(file)
+      const node = environment.moduleGraph.getModuleById(file)
       // The graph can still contain an old edge until Vite transforms a changed
       // importer again. Its previous source must not supply a location for it.
       if (!node || node.invalidationState === 'HARD_INVALIDATED') {
         return
       }
-      const edge = base.importOf(file, next) ?? importByOrder(node, file, next)
-      return edge && {
-        specifier: edge.specifier,
-        ...originalPosition(sources.get(node)?.sourceMap, edge.line!, edge.column!),
-      }
+      const [specifier, loc] = findImport(node, file, next) || []
+      return specifier === undefined
+        ? undefined
+        : { specifier, ...originalPosition(sources.get(node)?.sourceMap, loc!.line, loc!.column) }
     },
   }
 }
@@ -972,7 +969,7 @@ function devTraceGraph(
  * request. The lexer is ready by now: the importer's transform awaited it.
  */
 function enrichAndReportDev(
-  graph: DevModuleGraph,
+  environment: DevEnvironment,
   sources: WeakMap<DevModuleNode, DevSource>,
   source: DevSource,
   violation: PendingViolation,
@@ -980,13 +977,13 @@ function enrichAndReportDev(
   cwd: string | undefined,
 ): void {
   const cache = new Map<string, Map<string, ImportLocation>>()
-  const context = devGraphContext(graph, sources)
-  const trace = buildTrace(devTraceGraph(context, graph, sources, cwd, cache), violation.importer, maxTraceDepth, true)
+  const context = devGraphContext(environment.moduleGraph, sources)
+  const trace = buildTrace(devTraceGraph(context, environment, sources, cwd, cache), violation.importer, maxTraceDepth, true)
 
   let snippet: ImpoundSnippet | undefined
   const imports = lexImports(cache, violation.importer, source.code)
-  const loc = findImportLocation(imports, violation.rawId, violation.id, violation.importer, cwd)
-    ?? findUniqueAliasedImport(imports, violation.rawId, violation.id)
+  const aliased = [...imports.keys()].filter(specifier => withoutAlias(environment, specifier) === violation.rawId)
+  const loc = imports.get(violation.rawId) ?? (aliased.length === 1 ? imports.get(aliased[0]!) : undefined)
   if (loc) {
     snippet = snippetFor(source, loc)
   }
@@ -1136,12 +1133,12 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
       let resolvedId: string | undefined
       let relativeId: string | undefined
       let relativeImporter: string | undefined
-      const devGraph = traceMode === 'eager' ? devModuleGraph(this) : undefined
+      const dev = traceMode === 'eager' ? devEnvironment(this) : undefined
 
       // The backwards walk crosses ancestors that no matcher includes, so every edge
       // is recorded and not only those from included importers. A dev server's own
       // graph already has them.
-      if (traceMode === 'eager' && !devGraph) {
+      if (traceMode === 'eager' && !dev) {
         resolvedId = RELATIVE_IMPORT_RE.test(rawId)
           ? join(stripQuery(importer), '..', rawId)
           : rawId
@@ -1212,12 +1209,12 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
                 warnedMessages,
               }
 
-              const devNode = devGraph?.getModuleById(importer)
+              const devNode = dev?.moduleGraph.getModuleById(importer)
               const devSource = devNode && devSources.get(devNode)
-              if (devGraph && devSource) {
-                enrichAndReportDev(devGraph, devSources, devSource, violation, maxTraceDepth, cwd)
+              if (dev && devSource) {
+                enrichAndReportDev(dev, devSources, devSource, violation, maxTraceDepth, cwd)
               }
-              else if (!devGraph && traceMode === 'eager' && moduleImports.has(importer)) {
+              else if (!dev && traceMode === 'eager' && moduleImports.has(importer)) {
                 enrichAndReport(violation, moduleImports, moduleSources, getEagerGraph(), maxTraceDepth, cwd, warnedMessages)
               }
               else {
@@ -1323,8 +1320,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
      * On a dev server, parse imports only for violations. A matched module's sourcemap
      * must be read now, before later plugins add their maps to this transform context.
      */
-    function rememberDevModule(graph: DevModuleGraph, code: string, id: string, getCombinedSourcemap?: () => unknown): void {
-      const node = graph.getModuleById(id)
+    function rememberDevModule(dev: DevEnvironment, code: string, id: string, getCombinedSourcemap?: () => unknown): void {
+      const node = dev.moduleGraph.getModuleById(id)
       // bundledDev has no node here; its pending violations are reported at buildEnd.
       if (!node) {
         return
@@ -1341,17 +1338,17 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
       if (pending) {
         pendingViolations.delete(id)
         for (const violation of pending) {
-          enrichAndReportDev(graph, devSources, source, violation, maxTraceDepth, cwd)
+          enrichAndReportDev(dev, devSources, source, violation, maxTraceDepth, cwd)
         }
       }
     }
 
-    function traceTransform(code: string, id: string, getCombinedSourcemap?: () => unknown, devGraph?: DevModuleGraph): Promise<void> | undefined {
+    function traceTransform(code: string, id: string, getCombinedSourcemap?: () => unknown, dev?: DevEnvironment): Promise<void> | undefined {
       if (BINARY_ASSET_RE.test(id))
         return
 
-      const record = devGraph
-        ? () => rememberDevModule(devGraph, code, id, getCombinedSourcemap)
+      const record = dev
+        ? () => rememberDevModule(dev, code, id, getCombinedSourcemap)
         : () => registerModule(code, id, getCombinedSourcemap)
       const pending = whenLexerReady()
       if (pending) {
@@ -1362,7 +1359,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
 
     const transformWithSourceMap = {
       transform(this: { getCombinedSourcemap?: () => SourceMap }, code: string, id: string) {
-        return traceTransform(code, id, this.getCombinedSourcemap?.bind(this), devModuleGraph(this))
+        return traceTransform(code, id, this.getCombinedSourcemap?.bind(this), devEnvironment(this))
       },
     }
 
