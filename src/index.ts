@@ -602,19 +602,27 @@ function whenLexerReady(): Promise<void> | undefined {
   })
 }
 
+/** Locations by specifier, and whether the code could be parsed as JavaScript at all. */
+interface ImportMap extends Map<string, ImportLocation> {
+  parsed: boolean
+}
+type ImportCache = Map<string, ImportMap>
+
 /** Lex a module's imports once per reporting pass. Only modules on a violation's chain are read. */
-function lexImports(cache: Map<string, Map<string, ImportLocation>>, id: string, code: string): Map<string, ImportLocation> {
+function lexImports(cache: ImportCache, id: string, code: string): ImportMap {
   const cached = cache.get(id)
   if (cached) {
     return cached
   }
-  let locations = new Map<string, ImportLocation>()
+  let locations: ImportMap
   try {
     const [imports] = parse(code, id)
-    locations = getImportLocations(code, imports)
+    locations = Object.assign(getImportLocations(code, imports), { parsed: true })
   }
   catch {
-    // Not parseable as ESM (a raw asset, or already-compiled output). No positions, no snippet.
+    // Not parseable as ESM (a raw asset, an SFC, or already-compiled output). The compiled
+    // code is located instead, rather than guessing in a file which is not JavaScript.
+    locations = Object.assign(new Map<string, ImportLocation>(), { parsed: false })
   }
   cache.set(id, locations)
   return locations
@@ -644,11 +652,35 @@ function nativeFile(module: NativeModule | null | undefined): string | undefined
 /** What precedes the specifier of an import. A dynamic one can have a comment there. */
 const IMPORT_START_RE = /\b(?:from|import)\s*(?:\(\s*)?(?:\/\*[^*]*\*\/\s*)?$/
 
+/** Blank everything outside `<script>` blocks, keeping line breaks, for markup such as an SFC. */
+function scriptBlocksOnly(code: string): string {
+  const blocks = [...code.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
+  const blank = (text: string) => text.replace(/[^\n]/g, ' ')
+  if (!blocks.length) {
+    // No script block, so nothing in the markup can be an import.
+    return blank(code)
+  }
+  let result = ''
+  let cursor = 0
+  for (const block of blocks) {
+    const start = block.index! + block[0].indexOf('>') + 1
+    const end = block.index! + block[0].length - '</script>'.length
+    result += blank(code.slice(cursor, start)) + code.slice(start, end)
+    cursor = end
+  }
+  return result + blank(code.slice(cursor))
+}
+
 /** Find an import in a file as it was written, which may not be plain JavaScript. */
-function locateInSource(code: string, imports: Map<string, ImportLocation>, specifier: string): { line: number, column: number, repeated?: boolean } | undefined {
+function locateInSource(code: string, imports: ImportMap, specifier: string): { line: number, column: number, repeated?: boolean } | undefined {
   const loc = imports.get(specifier)
   if (loc) {
     return loc
+  }
+  if (!imports.parsed) {
+    // Markup such as an SFC: only an import inside a script block can be real, and blanking
+    // the rest keeps the line numbers.
+    code = scriptBlocksOnly(code)
   }
   const statement = new RegExp(`\\b(?:from|import)\\s*\\(?\\s*(["'])${specifier.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&')}\\1`)
   // Blank out comments, and strings other than the one an import ends with.
@@ -677,7 +709,7 @@ interface LocatedImport {
  * that was `compiled` from it for module `id`.
  */
 function locateImport(
-  cache: Map<string, Map<string, ImportLocation>>,
+  cache: ImportCache,
   file: string,
   id: string,
   specifier: string,
@@ -706,7 +738,7 @@ function locateImport(
 function nativeGraph({ moduleGraph }: NativeCompilation, readFile: (file: string) => string | undefined) {
   const modulesById = new Map<string, NativeModule>()
   const connections = new Map<string, NativeConnection[]>()
-  const imports = new Map<string, Map<string, ImportLocation>>()
+  const imports = new Map() as ImportCache
 
   const idOf = (module: NativeModule) => {
     const id = module.identifier()
@@ -833,7 +865,7 @@ async function resolveId(ctx: LazyGraphContext, specifier: string, importer: str
 
 /** What one `buildEnd` shares between violations: their chains and files overlap. */
 interface LazyCaches {
-  imports: Map<string, Map<string, ImportLocation>>
+  imports: ImportCache
   resolved: ResolvedImports
   located: Map<string, string>
   files: Map<string, Promise<string | undefined>>
