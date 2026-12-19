@@ -740,6 +740,7 @@ interface DevModuleNode {
 }
 interface DevModuleGraph {
   getModuleById: (id: string) => DevModuleNode | undefined
+  idToModuleMap: Map<string, DevModuleNode>
 }
 interface DevEnvironment {
   mode?: string
@@ -764,30 +765,10 @@ function withoutAlias(environment: DevEnvironment, specifier: string): string {
   return alias ? specifier.replace(alias.find, alias.replacement) : specifier
 }
 
-/**
- * Adapt Vite's dev module graph to the shape the lazy walk reads. Vite rewrites a module's
- * importers on every transform, so the chain follows edits without impound tracking edges,
- * and a module nothing imports is where the browser or runner started.
- */
-function devGraphContext(graph: DevModuleGraph, sources: WeakMap<DevModuleNode, DevSource>): LazyGraphContext {
-  return {
-    getModuleInfo(id) {
-      const node = graph.getModuleById(id)
-      /* v8 ignore start -- the walk only reaches ids Vite gave its own importers, and every
-         module on it went through the trace transform */
-      if (!node) {
-        return null
-      }
-      const importers: string[] = []
-      for (const importer of node.importers) {
-        if (importer.id) {
-          importers.push(importer.id)
-        }
-      }
-      return { code: sources.get(node)?.code ?? node.transformResult?.code, importers, isEntry: importers.length === 0 }
-      /* v8 ignore stop */
-    },
-  }
+/** The path an import in `file` points to, which can lack an extension. */
+function importPath(environment: DevEnvironment, file: string, specifier: string): string {
+  const path = withoutAlias(environment, specifier)
+  return RELATIVE_IMPORT_RE.test(path) ? join(stripQuery(file), '..', path) : path
 }
 
 /** Whether `path` can load a module: as it is, without its extension or as a directory. */
@@ -823,6 +804,57 @@ function originalPosition(sourceMap: unknown, line: number, column: number): { l
   }
 }
 
+/**
+ * Adapt Vite's dev module graph to the shape the lazy walk reads. Vite rewrites a module's
+ * importers on every transform, so the chain follows edits without impound tracking edges,
+ * and a module nothing imports is where the browser or runner started.
+ *
+ * Vite requests an import before it records the importer, so a module can be here without
+ * its importers. The source of a module that is still being transformed tells what it imports.
+ */
+function devGraphContext(
+  environment: DevEnvironment,
+  sources: WeakMap<DevModuleNode, DevSource>,
+  cache: Map<string, Map<string, ImportLocation>>,
+): LazyGraphContext {
+  function* pendingImporters(id: string): Generator<string> {
+    for (const [importer, node] of environment.moduleGraph.idToModuleMap) {
+      const source = node.transformResult ? undefined : sources.get(node)
+      if (!source || importer === id) {
+        continue
+      }
+      for (const specifier of lexImports(cache, importer, source.code).keys()) {
+        if (canLoad(importPath(environment, importer, specifier), id) || `\0${specifier}` === id) {
+          yield importer
+          break
+        }
+      }
+    }
+  }
+
+  return {
+    getModuleInfo(id) {
+      const node = environment.moduleGraph.getModuleById(id)
+      /* v8 ignore start -- the walk only reaches ids Vite gave its own importers, and every
+         module on it went through the trace transform */
+      if (!node) {
+        return null
+      }
+      const importers: string[] = []
+      for (const importer of node.importers) {
+        if (importer.id) {
+          importers.push(importer.id)
+        }
+      }
+      if (importers.length === 0) {
+        importers.push(...pendingImporters(id))
+      }
+      return { code: sources.get(node)?.code ?? node.transformResult?.code, importers, isEntry: importers.length === 0 }
+      /* v8 ignore stop */
+    },
+  }
+}
+
 /** Vite's dev graph, with the import behind each edge. */
 function devTraceGraph(
   context: LazyGraphContext,
@@ -842,9 +874,8 @@ function devTraceGraph(
 
     // The path of an import, unless it can load another module of this file as well.
     const byPath = imports.find(([specifier]) => {
-      const path = withoutAlias(environment, specifier)
-      const resolved = RELATIVE_IMPORT_RE.test(path) ? join(stripQuery(file), '..', path) : path
-      return resolved === next
+      const resolved = importPath(environment, file, specifier)
+      return resolved === next || `\0${specifier}` === next
         || (canLoad(resolved, next) && modules.every(({ id }) => id === next || !id || !canLoad(resolved, id)))
     })
     if (byPath) {
@@ -891,7 +922,7 @@ function enrichAndReportDev(
   cwd: string | undefined,
 ): void {
   const cache = new Map<string, Map<string, ImportLocation>>()
-  const context = devGraphContext(environment.moduleGraph, sources)
+  const context = devGraphContext(environment, sources, cache)
   const trace = buildTrace(devTraceGraph(context, environment, sources, cwd, cache), violation.importer, maxTraceDepth, true)
 
   let snippet: ImpoundSnippet | undefined
