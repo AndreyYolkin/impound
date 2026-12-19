@@ -338,6 +338,57 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     expect(errors[0]).toContain('Denied [importing `secret.js` from `mid.js`]')
   })
 
+  it('reports an import from a module the bundler names differently', async () => {
+    const { errors } = await build(name, {
+      'entry.js': 'import "./virt.js!=!./id.cjs!./mid.txt"\n',
+      'id.cjs': 'module.exports = code => code\n',
+      'mid.txt': 'import "./secret.js"\n',
+      'secret.js': '',
+    }, { include: [/virt\.js$/] })
+
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('Denied [importing `secret.js` from `virt.js`]')
+  })
+
+  it('reports a cached violation when the instance order changes', async () => {
+    const root = project({
+      'client.js': 'console.log("client")\n',
+      'server.js': 'import "./mid.js"\n',
+      'mid.js': 'import "./secret.js"\n',
+      'secret.js': '',
+    })
+    // Fixed cache names, as a real client/server config has
+    const cache = (entry: string) => name === 'webpack'
+      ? { type: 'filesystem', name: entry, cacheDirectory: join(root, '.cache') }
+      : { type: 'persistent', storage: { type: 'filesystem', directory: join(root, '.cache', entry) } }
+    const config = (entry: string) => ({
+      mode: 'production',
+      devtool: false,
+      context: root,
+      entry: join(root, entry),
+      output: { path: join(root, 'out', entry) },
+      cache: cache(entry),
+      plugins: [ImpoundPlugin[name]({ cwd: root, trace: true, patterns: [[/secret/, 'Denied']] })],
+    })
+    const build = async (configs: object[]) => {
+      const compiler = bundlers[name](configs) as any
+      const stats = await new Promise<any>((resolve, reject) => compiler.run((error: Error | null, stats: unknown) => error ? reject(error) : resolve(stats)))
+      await new Promise(resolve => compiler.close(resolve))
+      const children = stats.stats ?? [stats]
+      return {
+        errors: children.flatMap((stats: any) => stats.toJson({ all: false, errors: true }).errors!.map((error: any) => error.message)),
+        // The instance number in a proxy id must not depend on how many plugins ran before
+        proxies: children.flatMap((stats: any) => [...stats.compilation.modules].map((module: any) => module.resource).filter((resource: string) => /impound/.test(resource))),
+      }
+    }
+
+    // Client and server together, then only the server, as `webpack --config-name server` does
+    expect((await build([config('client.js'), config('server.js')])).errors).toHaveLength(1)
+    const server = await build([config('server.js')])
+    expect(server.errors).toHaveLength(1)
+    expect(server.proxies.join()).toContain('%3F0-')
+  })
+
   it('reports an import once when two instances deny it', async () => {
     const { errors } = await build(name, files, [{}, {}])
     expect(errors).toHaveLength(1)

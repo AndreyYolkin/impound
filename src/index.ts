@@ -538,6 +538,8 @@ interface LazyGraphContext {
 
 interface NativeModule {
   identifier: () => string
+  matchResource?: string
+  nameForCondition?: () => string | null | undefined
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
@@ -558,9 +560,16 @@ interface NativeCompiler {
   inputFileSystem?: { readFileSync?: (path: string) => string | { toString: () => string } } | null
 }
 
+/** The slice of rsbuild's plugin API which reaches the rspack compiler underneath. */
+interface RsbuildApi {
+  modifyRspackConfig: (fn: (config: { plugins: { apply: (compiler: unknown) => void }[] }) => void) => void
+}
+
 /** An import webpack or rspack resolved to the proxy. */
 interface DeniedImport {
   importer: string
+  /** What the bundler calls the importer when matching rules, which a `matchResource` can change. */
+  named?: string
   module: NativeModule
   /** The id impound denied, which an alias can make differ from the specifier. */
   rawId: string
@@ -760,7 +769,8 @@ function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: n
       const importer = nativeFile(originModule)
       if (importer && dependency?.request && originModule !== proxy && !seen.has(importer)) {
         seen.add(importer)
-        yield { importer, module: originModule!, rawId, specifier: dependency.request }
+        const named = originModule!.nameForCondition?.()
+        yield { importer, named: named ? stripQuery(named) : undefined, module: originModule!, rawId, specifier: dependency.request }
       }
     }
   }
@@ -967,20 +977,30 @@ async function enrichAndReportDev(
   reportViolation(violation, trace, loc && snippetFor(source, loc), cwd, violation.errorFn!, violation.warnedMessages, markEntry)
 }
 
-let instances = 0
+// One counter per compiler, so a proxy id is the same when a build is restored from its
+// cache in another process. Without a compiler, as on rsbuild, the order of instances is used.
+const instances = new WeakMap<object, number>()
+let unattachedInstances = 0
 
 export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta) => {
   const matchers = 'matchers' in globalOptions ? globalOptions.matchers : [globalOptions]
   // 'eager' collects the graph during transform, 'lazy' reads the bundler's at buildEnd.
   // webpack and rspack have their graph ready on every build, in watch mode too, so both
-  // modes read it there.
-  const nativeBuilder = meta.framework === 'webpack' || meta.framework === 'rspack'
+  // modes read it there. rsbuild runs rspack underneath.
+  const nativeBuilder = meta.framework === 'webpack' || meta.framework === 'rspack' || meta.framework === 'rsbuild'
   const traceMode: 'off' | 'eager' | 'lazy' = globalOptions.trace === 'lazy' || (nativeBuilder && globalOptions.trace === true)
     ? 'lazy'
     : globalOptions.trace === true ? 'eager' : 'off'
   const traceEnabled = traceMode !== 'off'
   const nativeTrace = traceEnabled && nativeBuilder
-  const instance = instances++
+  // The compiler a build is restored from cache shares, so the ids in it stay the same.
+  // A unit test can call the factory without one.
+  const { webpack, rspack } = meta as { webpack?: { compiler: object }, rspack?: { compiler: object } }
+  const compiler = meta.framework === 'webpack' ? webpack?.compiler : meta.framework === 'rspack' ? rspack?.compiler : undefined
+  const instance = compiler ? (instances.get(compiler) ?? 0) : unattachedInstances++
+  if (compiler) {
+    instances.set(compiler, instance + 1)
+  }
   const maxTraceDepth = globalOptions.maxTraceDepth ?? 20
 
   const moduleImports = new Map<string, Map<string, ImportLocation>>()
@@ -1076,11 +1096,26 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     return (cachedEagerGraph ??= eagerGraph(moduleImports, resolvedImports, entries, cwd))
   }
 
+  // In rsbuild, unplugin does not call the plugin's rspack hook, so the compiler is reached
+  // through the config it builds.
+  const reportNative: Omit<UnpluginOptions, 'name'> = meta.framework === 'rsbuild'
+    ? {
+        rsbuild: {
+          setup(api: RsbuildApi) {
+            api.modifyRspackConfig((config) => {
+              config.plugins.push({ apply: reportNativeViolations })
+            })
+          },
+        },
+      }
+    : { webpack: reportNativeViolations, rspack: reportNativeViolations }
+
   const plugins: UnpluginOptions[] = [{
     name: 'impound',
     enforce: 'pre' as const,
-    // Reports any violation still held once the build's graph is complete.
-    ...(nativeTrace ? { webpack: reportNativeViolations, rspack: reportNativeViolations } : traceEnabled ? { buildEnd: reportHeldViolations } : {}),
+    // Reports any violation still held once the build's graph is complete. In rsbuild the
+    // rspack hook is not called, so the compiler is reached through its config.
+    ...(nativeTrace ? reportNative : traceEnabled ? { buildEnd: reportHeldViolations } : {}),
     load: {
       filter: { id: PROXY_ID_RE },
       handler(id: string) {
@@ -1461,8 +1496,11 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         })
         const check = plugins[0]!.resolveId as (rawId: string, importer: string) => void
 
-        for (const { importer, module, rawId, specifier } of denied) {
-          const key = nativeKey(importer, rawId)
+        for (const { importer, named, module, rawId, specifier } of denied) {
+          // A `matchResource` is what the bundler passed as the importer, so the violation is
+          // held under that name, while the module itself is the real file.
+          const keys = [nativeKey(importer, rawId), named && nativeKey(named, rawId)]
+          const key = keys.find((key): key is string => !!key && pendingViolations.has(key)) ?? nativeKey(importer, rawId)
           if (!pendingViolations.has(key)) {
             // The bundler did not ask about this one, so match it now.
             check(rawId, importer)
