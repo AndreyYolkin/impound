@@ -176,7 +176,8 @@ describe('trace mode on a vite dev server', () => {
       enforce: 'pre',
       async resolveId(id) {
         if (id.includes('slow')) {
-          await reported
+          // Let the request end when the report is missing, so that the server can close
+          await Promise.race([reported, new Promise(resolve => setTimeout(resolve, 3000))])
         }
       },
     }
@@ -458,12 +459,16 @@ describe('trace mode on a vite dev server', () => {
     expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js'), import: 'virtual:b', line: 1, column: 8 }, { file: '\0module/b' }])
   })
 
-  it('gives no position when the code came from another file', async () => {
+  it.each([
+    ['e.txt', 'src/e.js'],
+    ['generated/e.js', 'src/e.js'],
+    ['../src/e.js', 'src/e.js:5:0'],
+  ])('gives a position only in the file itself when a map points to %s', async (source, step) => {
     const compile: Plugin = {
       name: 'compile',
       enforce: 'pre',
       transform: (code, id) => id.endsWith('e.js')
-        ? { code, map: { version: 3, sources: ['e.txt'], sourcesContent: ['\n\n\n\nimport "./a.js"\n'], names: [], mappings: 'AAIA,gBAAgB' } }
+        ? { code, map: { version: 3, sources: [source], sourcesContent: ['\n\n\n\nimport "./a.js"\n'], names: [], mappings: 'AAIA,gBAAgB' } }
         : undefined,
     }
     const { violations, load } = await devServer({
@@ -473,7 +478,38 @@ describe('trace mode on a vite dev server', () => {
     }, {}, [compile])
     await load('/src/e.js', '/src/a.js')
 
-    expect(positions(violations[0])).toEqual(['src/e.js', 'src/a.js'])
+    expect(positions(violations[0])).toEqual([step, 'src/a.js'])
+  })
+
+  it('gives no position in a changed importer while Vite loads it again', async () => {
+    let load: (() => void) | undefined
+    const pause: Plugin = {
+      name: 'pause',
+      enforce: 'pre',
+      load: id => load && id.endsWith('e.js') ? new Promise<undefined>(resolve => load = () => resolve(undefined)) : undefined,
+    }
+    const { violations } = await devServer({
+      'src/e.js': 'import "./a.js"\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [pause])
+    const { moduleGraph, transformRequest } = server!.environments.client
+    const request = transformRequest.bind(server!.environments.client)
+    await request('/src/e.js')
+    await vi.waitFor(() => expect(violations).toHaveLength(1))
+    expect(positions(violations[0])).toEqual(['src/e.js:1:8', 'src/a.js'])
+
+    load = () => {}
+    writeFileSync(join(root!, 'src/e.js'), '\n\nimport "./a.js"\n')
+    for (const file of ['src/a.js', 'src/e.js']) {
+      moduleGraph.invalidateModule(moduleGraph.getModuleById(join(root!, file))!)
+    }
+    const entry = request('/src/e.js')
+    await request('/src/a.js')
+    load()
+    await entry
+
+    expect(positions(violations[1])).toEqual(['src/e.js', 'src/a.js'])
   })
 
   it('does not take an invalidated module for an importer', async () => {
@@ -713,6 +749,22 @@ describe('structured errors', () => {
 
     const error = await load('/b.js').then(() => undefined, (e: Record<string, unknown>) => e)
     expect(error?.sources).toEqual(['b.js:1:9', 'a.js', 'e.js'])
+  })
+
+  it('gives no line for a snippet that comes from another file', async () => {
+    const compile: Plugin = {
+      name: 'compile',
+      enforce: 'pre',
+      transform: (code, id) => id.endsWith('b.js')
+        ? { code, map: { version: 3, sources: ['b.txt'], sourcesContent: ['\n\n\n\nimport "./secret.js"\n'], names: [], mappings: 'AAIA' } }
+        : undefined,
+    }
+    const { load } = await devServer(files, { ...options, structuredErrors: true }, [compile])
+    await load('/e.js', '/a.js')
+
+    const error = await load('/b.js').then(() => undefined, (e: Record<string, unknown>) => e)
+    expect(error?.snippet).toMatchObject({ line: 5 })
+    expect(error?.sources).toEqual(['b.js', 'a.js:2:9', 'e.js:1:9'])
   })
 
   it('leaves virtual modules out of the sources', async () => {

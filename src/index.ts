@@ -6,7 +6,7 @@ import { Buffer } from 'node:buffer'
 import { setTimeout as delay } from 'node:timers/promises'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
-import { basename, isAbsolute, join, relative } from 'pathe'
+import { isAbsolute, join, relative, resolve } from 'pathe'
 import { createUnplugin } from 'unplugin'
 import { createFilter } from 'unplugin-utils'
 
@@ -119,11 +119,13 @@ export interface ImpoundSharedOptions {
    * It walks Vite's module graph for the chain. `'lazy'` collects nothing and reads the
    * bundler's own graph at `buildEnd` instead.
    *
-   * Use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
-   * `buildEnd` when it shuts down, so violations would go unreported for the session.
+   * On webpack and rspack both modes read the compilation's graph once its modules are
+   * built, on every build and rebuild, and report every violation.
    *
-   * With `error: true`, lazy reports the first violation and fails the build there, so
-   * later ones stay unreported until it is fixed.
+   * Elsewhere, use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
+   * `buildEnd` when it shuts down, so violations would go unreported for the session. With
+   * `error: true`, lazy reports the first violation and fails the build there, so later ones
+   * stay unreported until it is fixed.
    *
    * Lazy needs a module graph, which every bundler but esbuild exposes; there it
    * reports the plain message.
@@ -187,7 +189,7 @@ interface PendingViolation {
   errorFn?: ErrorFn
   useConsoleError: boolean
   structuredErrors: boolean
-  /** The snippet shows code made from the file, so its line is not one in the file. */
+  /** The snippet shows code made from the file or another one, so its line is not one in the file. */
   generatedSnippet?: boolean
   warnedMessages: Set<string> | undefined
 }
@@ -470,6 +472,7 @@ function enrichAndReport(
     const loc = findImportLocation(importerImports, rawId, id, importer, cwd)
     if (loc) {
       snippet = snippetFor(importerSource, loc)
+      violation.generatedSnippet = !originalPosition(importerSource.sourceMap, importer, loc.line, loc.column)
     }
   }
 
@@ -574,6 +577,7 @@ interface LazyGraphContext {
 }
 
 interface NativeModule {
+  identifier: () => string
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
@@ -659,6 +663,9 @@ function nativeFile(module: NativeModule | null | undefined): string | undefined
   return virtual ? stripQuery(decodeURIComponent(virtual)) : resource
 }
 
+/** What precedes the specifier of an import. A dynamic one can have a comment there. */
+const IMPORT_START_RE = /\b(?:from|import)\s*(?:\(\s*)?(?:\/\*[^*]*\*\/\s*)?$/
+
 /** Find an import in a file as it was written, which may not be plain JavaScript. */
 function locateInSource(code: string, imports: Map<string, ImportLocation>, specifier: string): { line: number, column: number } | undefined {
   const loc = imports.get(specifier)
@@ -666,9 +673,10 @@ function locateInSource(code: string, imports: Map<string, ImportLocation>, spec
     return loc
   }
   const statement = new RegExp(`\\b(?:from|import)\\s*\\(?\\s*(["'])${specifier.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&')}\\1`)
-  // Blank out comments, and skip strings so that a `/*` in a glob does not start one.
+  // Blank out comments, and strings other than the one an import ends with.
   const lines = code
-    .replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, (match, quote) => quote ? match : match.replace(/./g, ' '))
+    .replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\[\s\S]|[^\\`])*`|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, (match, quote, offset) =>
+      quote && IMPORT_START_RE.test(code.slice(Math.max(0, offset - 100), offset)) ? match : match.replace(/./g, ' '))
     .split('\n')
   for (const [index, line] of lines.entries()) {
     const match = statement.exec(line)
@@ -687,17 +695,18 @@ interface LocatedImport {
 }
 
 /**
- * Locate an import of module `id` in `original`, its file as it is on disk, or else in the
- * `compiled` code.
+ * Locate an import of `file` in `original`, the file as it is on disk, or else in the code
+ * that was `compiled` from it for module `id`.
  */
 function locateImport(
   cache: Map<string, Map<string, ImportLocation>>,
+  file: string,
   id: string,
   specifier: string,
   original: string | undefined,
   compiled: () => string | null | undefined,
 ): LocatedImport | undefined {
-  const loc = original && locateInSource(original, lexImports(cache, `original:${stripQuery(id)}`, original), specifier)
+  const loc = original && locateInSource(original, lexImports(cache, `original:${file}`, original), specifier)
   if (loc) {
     return { code: original, line: loc.line, column: loc.column, original: true }
   }
@@ -709,50 +718,76 @@ function locateImport(
   }
 }
 
-/** webpack's and rspack's module graph, by file. */
-function nativeGraph({ moduleGraph, modules }: NativeCompilation, readFile: (file: string) => string | undefined) {
-  const modulesOf = new Map<string, NativeModule[]>()
-  for (const module of modules) {
-    const file = nativeFile(module)
-    if (file) {
-      const existing = modulesOf.get(file)
-      existing ? existing.push(module) : modulesOf.set(file, [module])
-    }
+/**
+ * webpack's and rspack's module graph, by module id. The parts of an SFC are modules of one
+ * file that import each other, so a module's importers are those of the part that others
+ * import. Two modules of a file that do not, such as with another query, stay apart.
+ */
+function nativeGraph({ moduleGraph }: NativeCompilation, readFile: (file: string) => string | undefined) {
+  const modulesById = new Map<string, NativeModule>()
+  const connections = new Map<string, NativeConnection[]>()
+  const imports = new Map<string, Map<string, ImportLocation>>()
+
+  const idOf = (module: NativeModule) => {
+    const id = module.identifier()
+    modulesById.set(id, module)
+    return id
   }
 
-  function* incoming(file: string): Generator<NativeConnection> {
-    /* v8 ignore next -- the walk only reaches files of this compilation */
-    for (const module of modulesOf.get(file) || []) {
-      yield* moduleGraph.getIncomingConnections(module)
+  /** The connections to a module from other files. */
+  function incoming(id: string): NativeConnection[] {
+    let found = connections.get(id)
+    if (!found) {
+      found = []
+      const module = modulesById.get(id)!
+      const file = nativeFile(module)
+      const parts = new Map([[id, module]])
+      for (const part of parts.values()) {
+        for (const connection of moduleGraph.getIncomingConnections(part)) {
+          const { originModule } = connection
+          // Nor is the module behind `import(`./pages/${name}`)` a file.
+          if (originModule && [file, undefined].includes(nativeFile(originModule))) {
+            parts.set(idOf(originModule), originModule)
+          }
+          else {
+            found.push(connection)
+          }
+        }
+      }
+      connections.set(id, found)
     }
+    return found
   }
 
-  const locate = (file: string, module: NativeModule, specifier: string) =>
-    // The modules of one file have different code
-    locateImport(new Map(), file, specifier, readFile(file), () => module.originalSource?.()?.source()?.toString())
+  /** Where a module has an import, and the code to show for it. */
+  function locate(module: NativeModule, specifier: string): LocatedImport | undefined {
+    const file = nativeFile(module)!
+    return locateImport(imports, file, module.identifier(), specifier, readFile(file), () => module.originalSource?.()?.source()?.toString())
+  }
 
   const graph: TraceGraph = {
-    * parents(file) {
-      for (const { originModule } of incoming(file)) {
-        const parent = nativeFile(originModule)
-        if (parent && parent !== file) {
-          yield parent
-        }
+    * parents(id) {
+      for (const { originModule } of incoming(id)) {
+        yield idOf(originModule!)
       }
     },
     // A connection with no origin is an entry dependency.
-    isEntry: file => [...incoming(file)].some(({ originModule }) => !originModule),
-    importOf(file, next) {
+    isEntry: id => incoming(id).some(({ originModule }) => !originModule),
+    importOf(id, next) {
       for (const { originModule, dependency } of incoming(next)) {
         /* v8 ignore next -- an import always has a request, other dependency types may not */
-        if (dependency?.request && nativeFile(originModule) === file) {
-          const loc = locate(file, originModule!, dependency.request)
+        if (dependency?.request && originModule?.identifier() === id) {
+          const loc = locate(originModule, dependency.request)
           return { specifier: dependency.request, ...loc?.original && { line: loc.line, column: loc.column } }
         }
       }
     },
   }
-  return { graph, locate }
+
+  const trace = (module: NativeModule, maxDepth: number): ImpoundTraceStep[] =>
+    buildTrace(graph, idOf(module), maxDepth).map(step => ({ ...step, file: nativeFile(modulesById.get(step.file))! }))
+
+  return { trace, locate }
 }
 
 /**
@@ -822,7 +857,7 @@ async function enrichAndReportLazy(
   const importsOf = (id: string) => lexImports(cache, id, codeOf(id) || '')
   const locate = async (id: string, specifier: string) => {
     const original = await ctx.fs?.readFile(stripQuery(id), { encoding: 'utf8' }).catch(() => undefined)
-    return locateImport(cache, id, specifier, original, () => codeOf(id))
+    return locateImport(cache, stripQuery(id), id, specifier, original, () => codeOf(id))
   }
 
   const trace: ImpoundTraceStep[] = []
@@ -866,8 +901,6 @@ interface DevModuleNode {
   importers: Set<DevModuleNode>
   transformResult?: object | null
   invalidationState?: object | 'HARD_INVALIDATED'
-  lastInvalidationTimestamp: number
-  lastHMRTimestamp: number
 }
 interface DevEnvironment {
   mode?: string
@@ -882,18 +915,12 @@ interface DevEnvironment {
 
 /** What a transform leaves behind for a module, so a violation can be traced and shown. */
 interface DevSource extends ModuleSource {
-  /** When Vite had last invalidated the module. A later change makes this source outdated. */
-  invalidated: number
   /** The imports Vite asked impound about, which a later plugin can have added to the code. */
   requested: Set<string>
   /** Where the imports in the code are, once a violation needs them. */
   locations?: Map<string, ImportLocation>
   /** The module each import loads, once a violation needs it. */
   targets: Map<string, Promise<string | undefined>>
-}
-
-function lastInvalidation(node: DevModuleNode): number {
-  return Math.max(node.lastInvalidationTimestamp, node.lastHMRTimestamp)
 }
 
 /** A Vite dev server keeps a live module graph, which the eager path reads instead of its own. */
@@ -915,7 +942,7 @@ function locationsOf(file: string, source: DevSource): Map<string, ImportLocatio
 /**
  * Map a position in transformed code back to the original source. Without a sourcemap there
  * is no position to give, since the transformed one can point at an unrelated line. Neither
- * is there one when the code came from another file.
+ * is there one when the code came from another file, such as one a plugin compiled.
  */
 function originalPosition(sourceMap: unknown, file: string, line: number, column: number): { line: number, column: number } | undefined {
   if (!sourceMap) {
@@ -927,7 +954,8 @@ function originalPosition(sourceMap: unknown, file: string, line: number, column
     if (original.source == null) {
       return
     }
-    if (basename(original.source) === basename(stripQuery(file))) {
+    const path = stripQuery(file)
+    if (original.source === path || resolve(path, '..', original.source) === resolve(path)) {
       return { line: original.line, column: original.column }
     }
   }
@@ -974,7 +1002,7 @@ async function enrichAndReportDev(
   // again. Its previous source must not supply a location for it.
   const currentSource = (node: DevModuleNode | undefined) => {
     const source = node && sources.get(node)
-    return source && (node.invalidationState !== 'HARD_INVALIDATED' || source.invalidated === lastInvalidation(node)) ? source : undefined
+    return node?.invalidationState === 'HARD_INVALIDATED' ? undefined : source
   }
 
   // Vite requests an import before it records the importer, so a module can be in the graph
@@ -1024,6 +1052,8 @@ async function enrichAndReportDev(
     const target = await targetOf(importer, source, rawId) ?? rawId
     loc = (await findImport(importer, source, target))?.[1]
   }
+
+  violation.generatedSnippet = !loc || !originalPosition(source.sourceMap, importer, loc.line, loc.column)
 
   // Only the lazy path leaves errorFn unset.
   reportViolation(violation, trace, loc && snippetFor(source, loc), cwd, violation.errorFn!, violation.warnedMessages, {
@@ -1085,18 +1115,23 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
 
   const cwd = globalOptions.cwd
 
-  function hold(importer: string, violation: PendingViolation): void {
-    if (violation.warnedMessages) {
-      const key = `${importer}\0${violation.message}`
+  /** webpack and rspack violations are held by import, and stay for the next rebuild. */
+  const nativeKey = (importer: string, rawId: string) => `${stripQuery(importer)}\0${rawId}`
+
+  function hold(violation: PendingViolation): void {
+    const { importer, rawId, message, warnedMessages } = violation
+    if (warnedMessages && !nativeTrace) {
+      const key = `${importer}\0${message}`
       if (heldMessages.has(key)) {
         return
       }
       heldMessages.add(key)
     }
-    let pending = pendingViolations.get(importer)
+    const key = nativeTrace ? nativeKey(importer, rawId) : importer
+    let pending = pendingViolations.get(key)
     if (!pending) {
       pending = []
-      pendingViolations.set(importer, pending)
+      pendingViolations.set(key, pending)
     }
     pending.push(violation)
   }
@@ -1188,6 +1223,9 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
       }
 
       const rawId = id
+      if (nativeTrace) {
+        pendingViolations.delete(nativeKey(importer, rawId))
+      }
       // Lazily computed once per call and shared across matchers
       let resolvedId: string | undefined
       let relativeId: string | undefined
@@ -1246,6 +1284,10 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         let formattedImporter: string | undefined
 
         for (const [pattern, warning, suggestions] of options.patterns) {
+          if (pattern instanceof RegExp) {
+            // A global or sticky pattern goes on from its last match.
+            pattern.lastIndex = 0
+          }
           const usesImport = pattern instanceof RegExp
             ? pattern.test(id)
             : typeof pattern === 'string'
@@ -1283,7 +1325,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
               else {
                 // Held until the importer is transformed (eager) or the graph is
                 // complete (lazy).
-                hold(importer, violation)
+                hold(violation)
               }
             }
             else {
@@ -1391,7 +1433,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         return
       }
       // Only an included module can be a violation's importer, so only it needs a sourcemap.
-      const source: DevSource = { code, invalidated: lastInvalidation(node), requested: new Set(), targets: new Map() }
+      const source: DevSource = { code, requested: new Set(), targets: new Map() }
       if (includedByAny(id) && getCombinedSourcemap) {
         Object.assign(source, readSourceMap(getCombinedSourcemap))
       }
@@ -1441,7 +1483,20 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         handler: traceTransform,
       },
       rollup: transformWithSourceMap,
-      vite: filteredTransformWithSourceMap,
+      vite: {
+        ...filteredTransformWithSourceMap,
+        load: {
+          // Vite is about to transform the module again, so what is known about it is outdated.
+          // Before other plugins, since one that loads the module ends the hook.
+          order: 'pre',
+          handler(id: string) {
+            const node = devEnvironment(this)?.moduleGraph.getModuleById(id)
+            if (node) {
+              devSources.delete(node)
+            }
+          },
+        },
+      },
       rolldown: filteredTransformWithSourceMap,
     }
     plugins.push(tracePlugin)
@@ -1503,7 +1558,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         await whenLexerReady()
 
         const files = new Map<string, string | undefined>()
-        const { graph, locate } = nativeGraph(compilation, (file) => {
+        const { trace, locate } = nativeGraph(compilation, (file) => {
           if (!files.has(file)) {
             let code: string | undefined
             try {
@@ -1519,15 +1574,15 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         const check = plugins[0]!.resolveId as (rawId: string, importer: string) => void
 
         for (const { importer, module, rawId, specifier } of denied) {
-          // Matching the import again holds its violations.
-          pendingViolations.clear()
-          heldMessages.clear()
-          check(rawId, importer)
+          const key = nativeKey(importer, rawId)
+          if (!pendingViolations.has(key)) {
+            // The bundler did not ask about this one, so match it now.
+            check(rawId, importer)
+          }
 
-          const loc = locate(importer, module, specifier)
+          const loc = locate(module, specifier)
           const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
-          const trace = buildTrace(graph, importer, maxTraceDepth)
-          for (const violation of [...pendingViolations.values()].flat()) {
+          for (const violation of pendingViolations.get(key) ?? []) {
             const errorFn: ErrorFn = violation.useConsoleError
               ? console.error
               : (error, details) => {
@@ -1538,10 +1593,9 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
                   }
                   compilation.errors.push(toError(error))
                 }
-            reportViolation({ ...violation, generatedSnippet: !loc?.original }, trace, snippet, cwd, errorFn, violation.warnedMessages)
+            reportViolation({ ...violation, generatedSnippet: !loc?.original }, trace(module, maxTraceDepth), snippet, cwd, errorFn, violation.warnedMessages)
           }
         }
-        pendingViolations.clear()
       })
     })
   }

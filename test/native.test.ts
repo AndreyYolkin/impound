@@ -17,6 +17,7 @@ interface WatchingLike {
 }
 
 const bundlers = { webpack, rspack } as unknown as Record<'webpack' | 'rspack', (config: object) => {
+  hooks: { watchRun: { tap: (name: string, fn: () => void) => void } }
   watch: (options: object, callback: (error: Error | null, stats: StatsLike) => void) => WatchingLike
 }>
 
@@ -79,6 +80,14 @@ async function build(
     settle = resolve
   })
   const first = next()
+  // How many edits were made, and how many of them the running build has seen
+  const builds = { edits: 0, seen: 0 }
+  compiler.hooks.watchRun.tap('test', () => {
+    builds.seen = builds.edits
+    if (builds.edits) {
+      violations.length = 0
+    }
+  })
   const watching = compiler.watch({ aggregateTimeout: 10, poll: 50 }, (error, stats) => {
     last = stats
     settle(error ? [String(error)] : stats.toJson({ all: false, errors: true }).errors!.map(error => error.message))
@@ -95,15 +104,13 @@ async function build(
     }),
     /** Change a file and wait for the incremental build to settle. */
     edit: async (file: string, code: string) => {
-      // Files written just before the first build can trigger another one by themselves.
-      await new Promise(resolve => setTimeout(resolve, 300))
-      let errors: string[] = []
-      const collect = (async () => {
-        errors = await next()
-      })()
-      violations.length = 0
       writeFileSync(join(root, file), code)
-      await collect
+      builds.edits++
+      // A build that started before the change can still finish after it.
+      let errors: string[]
+      do {
+        errors = await next()
+      } while (builds.seen !== builds.edits)
       await new Promise(resolve => setTimeout(resolve, 200))
       return errors
     },
@@ -190,6 +197,78 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     }, {}, root => ({ module: { rules: [{ test: /a\.js$/, use: [join(root, 'script.cjs')] }] } }))
 
     expect(chain()).toEqual(['entry.js:1:8', 'a.js:8:8', 'b.js'])
+  })
+
+  it('does not take an import in a string for the real one', async () => {
+    const { chain } = await build(name, {
+      'entry.js': 'export const one = \'import "./a.js"\'\nexport const two = `\nimport "./a.js"\n`\n',
+      'a.js': '<p title=\'import "./b.js"\'>\n<script>\nimport(/* a comment */ "./b.js")\n</script>\n',
+      'b.js': 'import "./secret.js"\n',
+      'secret.js': '',
+      'add.cjs': 'module.exports = code => "import \\"./a.js\\";" + code',
+      'script.cjs': 'module.exports = code => code.split("\\n").filter(line => line.startsWith("import")).join("\\n")',
+    }, {}, root => ({ module: { rules: [
+      { test: /entry\.js$/, use: [join(root, 'add.cjs')] },
+      { test: /a\.js$/, use: [join(root, 'script.cjs')] },
+    ] } }))
+
+    expect(chain()).toEqual(['entry.js', 'a.js:3:24', 'b.js'])
+  })
+
+  it('follows the importers of the module with the denied import', async () => {
+    const { chain } = await build(name, {
+      'entry.js': 'import "./a.js?public"\nimport "./middle.js"\n',
+      'middle.js': 'import "./a.js?private"\n',
+      'a.js': 'export {}\n',
+      'secret.js': '',
+      'add.cjs': 'module.exports = code => "import \\"./secret.js\\";" + code',
+    }, {}, root => ({ module: { rules: [{ resourceQuery: /private/, use: [join(root, 'add.cjs')] }] } }))
+
+    expect(chain()).toEqual(['entry.js:2:8', 'middle.js:1:8', 'a.js'])
+  })
+
+  it('follows an import with a variable path', async () => {
+    const { chain } = await build(name, {
+      'entry.js': 'import("./pages/" + globalThis.page + ".js")\n',
+      'pages/a.js': 'import "../secret.js"\n',
+      'secret.js': '',
+    })
+
+    expect(chain()).toEqual(['entry.js', 'pages/a.js'])
+  })
+
+  it('reports every import a global pattern denies', async () => {
+    const { violations, edit } = await build(name, {
+      'entry.js': 'import "./secret-a.js"\nimport "./secret-b.js"\nimport "./other.js"\n',
+      'other.js': '',
+      'secret-a.js': '',
+      'secret-b.js': '',
+    }, { patterns: [[/secret/g, 'Denied']] })
+    const denied = () => violations.map(info => info.id).sort()
+    expect(denied()).toEqual(['secret-a.js', 'secret-b.js'])
+
+    await edit('other.js', 'export {}\n')
+    expect(denied()).toEqual(['secret-a.js', 'secret-b.js'])
+  })
+
+  it('asks a pattern about an import once', async () => {
+    const asked: string[] = []
+    const { violations } = await build(name, { 'entry.js': 'import "./secret.js"\n', 'secret.js': '' }, {
+      patterns: [[id => id === 'secret.js' && asked.push(id) === 1, 'Denied']],
+    })
+
+    expect(violations).toHaveLength(1)
+  })
+
+  it('reports only the importers a pattern denies', async () => {
+    const { violations } = await build(name, {
+      'entry.js': 'import "./a.js"\nimport "./b.js"\n',
+      'a.js': 'import "./secret.js"\n',
+      'b.js': 'import "./secret.js"\n',
+      'secret.js': '',
+    }, { patterns: [[(id, importer) => id.includes('secret') && importer === 'a.js', 'Denied']] })
+
+    expect(violations.map(info => info.importer)).toEqual(['a.js'])
   })
 
   it('gives no position for an import a loader adds', async () => {
