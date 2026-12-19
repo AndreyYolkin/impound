@@ -32,18 +32,31 @@ afterEach(async () => {
   }
 })
 
-async function devServer(files: Record<string, string>, options: Partial<ImpoundOptions> = {}, plugins: Plugin[] = [], aliases = false) {
+/** A plugin that runs after impound and adds an import to a file. */
+function append(file: string, code: string): Plugin {
+  return {
+    name: 'append',
+    enforce: 'post',
+    transform: (source, id) => id.endsWith(file) ? { code: `${source}\n${code}\n`, map: null } : undefined,
+  }
+}
+
+async function devServer(files: Record<string, string>, options: Partial<ImpoundOptions> = {}, plugins: Plugin[] = [], aliases: boolean | Record<string, string> = false) {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'impound-dev-')))
   for (const [file, code] of Object.entries(files)) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     writeFileSync(join(root, file), code)
   }
+  const dir = root
   const violations: ImpoundViolationInfo[] = []
   server = await createServer({
     root,
     configFile: false,
     logLevel: 'silent',
-    resolve: aliases ? { alias: { '@': join(root, 'src'), '~': join(root, 'src') } } : undefined,
+    resolve: {
+      alias: Object.entries(aliases === true ? { '@': 'src', '~': 'src' } : aliases || {})
+        .map(([find, path]) => ({ find, replacement: join(dir, path) })),
+    },
     server: { middlewareMode: true, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true, include: [] },
     plugins: [
@@ -62,7 +75,6 @@ async function devServer(files: Record<string, string>, options: Partial<Impound
     ],
   })
   const env = server.environments.client
-  const dir = root
   parsed.length = 0
   return {
     violations,
@@ -300,7 +312,7 @@ describe('trace mode on a vite dev server', () => {
     ])
   })
 
-  it('does not name another import when a glob makes up for one Vite leaves out', async () => {
+  it('names the right import when a glob makes up for one Vite leaves out', async () => {
     const { violations, load } = await devServer({
       // Both `c` imports are one module in Vite's graph, and the glob adds one of its own.
       'src/e.js': 'import "@/a"\nimport "@/c"\nimport "./c.js"\nexport const all = import.meta.glob("./g/*.js", { eager: true })\n',
@@ -311,7 +323,61 @@ describe('trace mode on a vite dev server', () => {
     }, {}, [], true)
     await load('/src/e.js', '/src/a.js')
 
-    expect(positions(violations[0])).toEqual(['src/e.js', 'src/a.js'])
+    expect(positions(violations[0])).toEqual(['src/e.js:1:8', 'src/a.js'])
+  })
+
+  it('does not mix up imports with the same name when a later plugin adds one', async () => {
+    const { violations, load } = await devServer({
+      // Both `left` imports are one module in Vite's graph, and the plugin adds one of its own.
+      'src/e.js': 'import "@/left/foo"\nimport "~/left/foo"\nimport "@/right/foo"\n',
+      'src/left/foo.js': '',
+      'src/right/foo.js': 'import "../secret.js"\n',
+      'src/helper.js': '',
+      'src/secret.js': '',
+    }, {}, [append('e.js', 'import "./helper.js"')], true)
+    await load('/src/e.js', '/src/right/foo.js')
+
+    expect(violations[0]?.trace?.[0]).toMatchObject({ import: '@/right/foo', line: 3 })
+  })
+
+  it('gives no position to a virtual import when a later plugin adds an import', async () => {
+    const virtual: Plugin = {
+      name: 'virtual',
+      resolveId: id => id === 'virtual:b' ? '\0virtual:b' : undefined,
+      load: id => id === '\0virtual:b' ? 'import "/src/secret.js"' : undefined,
+    }
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "virtual:b"\n',
+      'src/helper.js': '',
+      'src/secret.js': '',
+    }, {}, [virtual, append('e.js', 'import "./helper.js"')])
+    await load('/src/e.js', 'virtual:b')
+
+    expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js') }, { file: '\0virtual:b' }])
+  })
+
+  it('gives no position when an import could load two modules of a file', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "./foo"\n',
+      'src/foo.js': '',
+      'src/foo.ts': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [append('e.js', 'import "./foo.ts"')])
+    await load('/src/e.js', '/src/foo.ts')
+
+    expect(positions(violations[0])).toEqual(['src/e.js', 'src/foo.ts'])
+  })
+
+  it('omits a snippet when an allowed import has the same path after another alias', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "~/secret"\n',
+      'src/secret.js': '',
+      'other/secret.js': '',
+    }, { patterns: [[/^src\/secret/, 'Denied']] } as Partial<ImpoundOptions>, [append('e.js', 'import "@/secret"')], { '@': 'src', '~': 'other' })
+    await load('/src/e.js')
+
+    expect(violations).toHaveLength(1)
+    expect(violations[0]!.snippet).toBeUndefined()
   })
 
   it('omits a snippet when two aliases could match the same denied target', async () => {
@@ -326,7 +392,7 @@ describe('trace mode on a vite dev server', () => {
     expect(violations.every(info => info.snippet === undefined)).toBe(true)
   })
 
-  it('does not assign an alias position when a later plugin adds an import', async () => {
+  it('locates an alias when a later plugin adds an import', async () => {
     const inject: Plugin = {
       name: 'inject',
       enforce: 'post',
@@ -344,7 +410,7 @@ describe('trace mode on a vite dev server', () => {
     await load('/src/e.ts', '/src/a.ts', '/src/b.ts')
 
     expect(violations[0]!.trace?.map(step => relative(root!, step.file))).toEqual(['src/e.ts', 'src/a.ts', 'src/b.ts'])
-    expect(violations[0]!.trace?.[1]).toEqual({ file: join(root!, 'src/a.ts') })
+    expect(violations[0]!.trace?.[1]).toEqual({ file: join(root!, 'src/a.ts'), import: '@/b', line: 1, column: 7 })
   })
 
   it('fails the request with the chain when error is enabled', async () => {
