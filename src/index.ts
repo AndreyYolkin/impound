@@ -703,8 +703,11 @@ function devEnvironment(ctx: unknown): DevEnvironment | undefined {
   return environment?.mode === 'dev' && environment.moduleGraph ? environment : undefined
 }
 
-/** Set while impound resolves an import for a report, and in the plugins which that runs. */
-const locating = new AsyncLocalStorage<true>()
+/**
+ * The module whose imports impound is resolving for a report, also in the plugins which that
+ * runs. Such a plugin can have Vite transform another module, whose imports are checked.
+ */
+const locating = new AsyncLocalStorage<string>()
 
 /** How long a report waits for other imports. One can itself wait for the importer's request. */
 const RESOLVE_TIMEOUT = 1000
@@ -714,22 +717,24 @@ function locationsOf(file: string, source: DevSource): Map<string, ImportLocatio
 }
 
 /**
- * Map a position in transformed code back to the original source. Without a sourcemap there
- * is no position to give, since the transformed one can point at an unrelated line. Neither
- * is there one when the code came from another file, such as one a plugin compiled.
+ * Map the position of an import in transformed code back to the original source. Without a
+ * sourcemap there is no position to give, since the transformed one can point at an unrelated
+ * line. Neither is there one when the code came from another file, such as one a plugin
+ * compiled, or when the import is not on that line, as after a plugin that returned no map.
  */
-function originalPosition(sourceMap: unknown, file: string, line: number, column: number): { line: number, column: number } | undefined {
+function originalPosition(sourceMap: unknown, file: string, specifier: string, { line, column }: ImportLocation): { line: number, column: number } | undefined {
   if (!sourceMap) {
     return
   }
   try {
-    const original = originalPositionFor(new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0]), { line, column })
-    /* v8 ignore next 3 -- an import that came from the source is always covered by its map */
+    const tracer = new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0])
+    const original = originalPositionFor(tracer, { line, column })
     if (original.source == null) {
       return
     }
     const path = stripQuery(file)
-    if (original.source === path || resolve(path, '..', original.source) === resolve(path)) {
+    const text = sourceContentFor(tracer, original.source)?.split('\n')[original.line - 1]
+    if ((original.source === path || resolve(path, '..', original.source) === resolve(path)) && text?.includes(specifier) !== false) {
       return { line: original.line, column: original.column }
     }
   }
@@ -759,7 +764,7 @@ async function enrichAndReportDev(
   const targetOf = (file: string, source: DevSource, specifier: string) => {
     let target = source.targets.get(specifier)
     if (!target) {
-      target = locating.run(true, () => environment.pluginContainer.resolveId(specifier, file))
+      target = locating.run(file, () => environment.pluginContainer.resolveId(specifier, file))
         .then(resolved => resolved?.id, () => undefined)
       source.targets.set(specifier, target)
     }
@@ -782,26 +787,33 @@ async function enrichAndReportDev(
   // Vite requests an import before it records the importer, so a module can be in the graph
   // without its importers. The source of one still being transformed tells what it imports.
   const pending = new Map<string, Set<string>>()
+  const settled = new Set<string>()
   await Promise.all(Array.from(idToModuleMap, async ([file, node]) => {
     const source = node.transformResult ? undefined : currentSource(node)
     if (!source) {
       return
     }
     const specifiers = new Set([...locationsOf(file, source).keys(), ...source.requested])
-    await Promise.all(Array.from(specifiers, async (specifier) => {
-      const target = await targetOf(file, source, specifier)
+    const targets = await Promise.all(Array.from(specifiers, specifier => targetOf(file, source, specifier)))
+    for (const target of targets) {
       if (target) {
         pending.set(target, (pending.get(target) ?? new Set()).add(file))
       }
-    }))
+    }
+    if (!node.invalidationState && targets.every(Boolean)) {
+      settled.add(file)
+    }
   }))
 
-  // Vite rewrites a module's importers on every transform, so the chain follows edits, and
-  // a module nothing imports is where the browser or runner started.
+  // Vite rewrites a module's importers on every successful transform, so the chain follows
+  // edits, and a module nothing imports is where the browser or runner started. Until then,
+  // or after a failed one, the graph still has what a changed module used to import.
   const parents = (id: string) => {
     const importers = new Set(pending.get(id))
     for (const node of idToModuleMap.get(id)!.importers) {
-      importers.add(node.id!)
+      if (!settled.has(node.id!)) {
+        importers.add(node.id!)
+      }
     }
     return importers
   }
@@ -816,8 +828,8 @@ async function enrichAndReportDev(
     if (!found) {
       return { file }
     }
-    const [specifier, { line, column }] = found
-    return { file, import: specifier, ...originalPosition(source!.sourceMap, file, line, column) }
+    const [specifier, location] = found
+    return { file, import: specifier, ...originalPosition(source!.sourceMap, file, specifier, location) }
   }))
 
   let loc = locationsOf(importer, source).get(rawId)
@@ -948,7 +960,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
       if (id === PROXY_ID) {
         return id
       }
-      if (locating.getStore()) {
+      if (importer && locating.getStore() === importer) {
         return
       }
       if (!importer) {
