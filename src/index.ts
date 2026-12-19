@@ -3,6 +3,10 @@ import type { SourceMap } from 'rollup'
 import type { UnpluginBuildContext, UnpluginContext, UnpluginOptions } from 'unplugin'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Buffer } from 'node:buffer'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile as readDiskFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
@@ -12,8 +16,9 @@ import { createFilter } from 'unplugin-utils'
 
 const PROXY_ID = '\0impound:proxy'
 const PROXY_ID_RE = /^\0impound:proxy(?:\?|$)/
-// `\0impound:proxy?<instance>-<denied id>` as unplugin names it on webpack and rspack
-const NATIVE_PROXY_RE = /%00impound%3Aproxy%3F(\d+)-([\w-]+)$/
+// `\0impound:proxy?<instance>-<denied id>` as unplugin names it on webpack and rspack,
+// or the file a child compilation gets instead, which does not inherit virtual modules
+const NATIVE_PROXY_RE = /(?:%00impound%3Aproxy%3F|impound-proxy-)(\d+)-([\w-]+)(?:\.cjs)?$/
 // The directories unplugin keeps virtual modules in on webpack and on rspack
 const NATIVE_VIRTUAL_RE = /[\\/](?:_virtual_|node_modules[\\/]\.virtual[\\/](?:\d+[\\/])?)([^\\/]+)$/
 
@@ -42,6 +47,27 @@ function createMock(name, overrides = {}) {
 `.trim()
 const PROXY_CODE = `${PROXY_FACTORY_CODE}\nexport default createMock("mock");`
 const NATIVE_PROXY_CODE = `${PROXY_FACTORY_CODE}\nmodule.exports = createMock("mock");`
+
+/**
+ * A real mock module for rspack's child compilers, which do not inherit the virtual modules
+ * a proxy lives in, so it would not resolve there. The name carries what was denied, as the
+ * proxy's does, and unplugin only keeps an id virtual when the file itself does not exist.
+ */
+let nativeStubDir: string | undefined
+const nativeStubs = new Set<string>()
+function nativeStub(name?: string): string {
+  if (!nativeStubDir) {
+    nativeStubDir = mkdtempSync(join(tmpdir(), 'impound-'))
+    /* v8 ignore next -- runs when the process exits */
+    process.once('exit', () => rmSync(nativeStubDir!, { recursive: true, force: true }))
+  }
+  const file = join(nativeStubDir, `impound-proxy${name ? `-${name}` : ''}.cjs`)
+  if (!nativeStubs.has(file)) {
+    nativeStubs.add(file)
+    writeFileSync(file, NATIVE_PROXY_CODE)
+  }
+  return file
+}
 
 export interface ImpoundTraceStep {
   /** The file path in this step of the import chain. */
@@ -461,7 +487,20 @@ function enrichAndReport(
 ): void {
   const { id, rawId, importer, errorFn } = violation
 
-  const trace = buildTrace(graph, importer, maxTraceDepth)
+  // A step's position is in the code the bundler holds, as a module's is, so map it back the
+  // same way, and leave it out when the map does not put the import there.
+  const trace = buildTrace(graph, importer, maxTraceDepth).map((step) => {
+    const source = step.line == null ? undefined : moduleSources.get(step.file)
+    if (!source?.sourceMap || !step.import) {
+      return step
+    }
+    const position = originalPosition(source.sourceMap, step.file, step.import, { line: step.line!, column: step.column! })
+    if (position) {
+      return { ...step, ...position }
+    }
+    const { column, line, ...rest } = step
+    return rest
+  })
 
   let snippet: ImpoundSnippet | undefined
   const importerImports = moduleImports.get(importer)
@@ -472,7 +511,7 @@ function enrichAndReport(
     const loc = findImportLocation(importerImports, rawId, id, importer, cwd)
     if (loc) {
       snippet = snippetFor(importerSource, loc)
-      violation.generatedSnippet = !originalPosition(importerSource.sourceMap, importer, loc.line, loc.column)
+      violation.generatedSnippet = !originalPosition(importerSource.sourceMap, importer, rawId, loc)
     }
   }
 
@@ -578,6 +617,8 @@ interface LazyGraphContext {
 
 interface NativeModule {
   identifier: () => string
+  matchResource?: string
+  nameForCondition?: () => string | null | undefined
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
@@ -599,13 +640,22 @@ interface NativeCompilation {
   }
 }
 interface NativeCompiler {
-  hooks: { thisCompilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
+  // `compilation`, unlike `thisCompilation`, is also tapped in child compilers, which a
+  // plugin such as html-webpack-plugin creates.
+  hooks: { compilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
   inputFileSystem?: { readFileSync?: (path: string) => string | { toString: () => string } } | null
+}
+
+/** The slice of rsbuild's plugin API which reaches the rspack compiler underneath. */
+interface RsbuildApi {
+  modifyRspackConfig: (fn: (config: { plugins: { apply: (compiler: unknown) => void }[] }) => void) => void
 }
 
 /** An import webpack or rspack resolved to the proxy. */
 interface DeniedImport {
   importer: string
+  /** What the bundler calls the importer when matching rules, which a `matchResource` can change. */
+  named?: string
   module: NativeModule
   /** The id impound denied, which an alias can make differ from the specifier. */
   rawId: string
@@ -809,7 +859,9 @@ function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: n
       const importer = nativeFile(originModule)
       if (importer && dependency?.request && originModule !== proxy && !seen.has(importer)) {
         seen.add(importer)
-        yield { importer, module: originModule!, rawId, specifier: dependency.request }
+        const named = originModule!.nameForCondition?.()
+        /* v8 ignore next -- a module which can import has a name for condition */
+        yield { importer, named: named ? stripQuery(named) : undefined, module: originModule!, rawId, specifier: dependency.request }
       }
     }
   }
@@ -822,23 +874,39 @@ function sharesName(specifier: string, id: string): boolean {
 }
 
 /** The specifier in `file` that resolves to `target`, which an alias or a left out extension can hide. */
-async function findSpecifier(ctx: LazyGraphContext, imports: Map<string, ImportLocation>, file: string, target: string | undefined): Promise<string | undefined> {
+async function findSpecifier(ctx: LazyGraphContext, imports: Map<string, ImportLocation>, file: string, target: string | undefined, caches: LazyCaches): Promise<string | undefined> {
+  const key = `${file}\0${target}`
+  if (caches.located.has(key)) {
+    return caches.located.get(key)
+  }
   // Resolving runs the other plugins, so start with the likeliest.
   const specifiers = target ? [...imports.keys()].sort((a, b) => Number(sharesName(b, target)) - Number(sharesName(a, target))) : []
   for (const specifier of specifiers) {
-    if ((await resolveId(ctx, specifier, file)) === target) {
+    if ((await resolveId(ctx, specifier, file, caches.resolved)) === target) {
+      caches.located.set(key, specifier)
       return specifier
     }
   }
 }
 
-async function resolveId(ctx: LazyGraphContext, specifier: string, importer: string): Promise<string | undefined> {
-  try {
-    return (await ctx.resolve(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }))?.id
+/** Resolutions by importer and specifier, for one `buildEnd`: a chain repeats across violations. */
+type ResolvedImports = Map<string, string | undefined>
+
+async function resolveId(ctx: LazyGraphContext, specifier: string, importer: string, resolved: ResolvedImports): Promise<string | undefined> {
+  const key = `${importer}\0${specifier}`
+  if (!resolved.has(key)) {
+    // Another plugin can refuse the import, which leaves it unlocated.
+    resolved.set(key, await ctx.resolve(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }).then(result => result?.id, () => undefined))
   }
-  catch {
-    // Another plugin refuses the import
-  }
+  return resolved.get(key)
+}
+
+/** What one `buildEnd` shares between violations: their chains and files overlap. */
+interface LazyCaches {
+  imports: Map<string, Map<string, ImportLocation>>
+  resolved: ResolvedImports
+  located: Map<string, string>
+  files: Map<string, Promise<string | undefined>>
 }
 
 /** Enrich a held violation once the bundler's graph is complete. Nothing was collected earlier. */
@@ -848,16 +916,25 @@ async function enrichAndReportLazy(
   maxTraceDepth: number,
   cwd: string | undefined,
   errorFn: ErrorFn,
-  cache: Map<string, Map<string, ImportLocation>>,
+  caches: LazyCaches,
 ): Promise<void> {
   await whenLexerReady()
 
   const { importer, rawId } = violation
   const codeOf = (id: string) => ctx.getModuleInfo(id)?.code
-  const importsOf = (id: string) => lexImports(cache, id, codeOf(id) || '')
+  const importsOf = (id: string) => lexImports(caches.imports, id, codeOf(id) || '')
+  const readFile = (file: string) => {
+    let read = caches.files.get(file)
+    if (!read) {
+      // this.fs only exists in rollup 4.43 and later
+      read = (ctx.fs?.readFile(file, { encoding: 'utf8' }) ?? readDiskFile(file, 'utf8')).catch(() => undefined)
+      caches.files.set(file, read)
+    }
+    return read
+  }
   const locate = async (id: string, specifier: string) => {
-    const original = await ctx.fs?.readFile(stripQuery(id), { encoding: 'utf8' }).catch(() => undefined)
-    return locateImport(cache, stripQuery(id), id, specifier, original, () => codeOf(id))
+    const original = await readFile(stripQuery(id))
+    return locateImport(caches.imports, stripQuery(id), id, specifier, original, () => codeOf(id))
   }
 
   const trace: ImpoundTraceStep[] = []
@@ -870,7 +947,7 @@ async function enrichAndReportLazy(
       continue
     }
     const step: ImpoundTraceStep = { file: previous && stripQuery(previous) === stripQuery(file) ? stripQuery(file) : file }
-    const specifier = next && await findSpecifier(ctx, importsOf(file), file, next)
+    const specifier = next && await findSpecifier(ctx, importsOf(file), file, next, caches)
     if (specifier) {
       const loc = await locate(file, specifier)
       Object.assign(step, { import: specifier }, loc?.original && { line: loc.line, column: loc.column })
@@ -882,8 +959,8 @@ async function enrichAndReportLazy(
   let specifier: string | undefined = rawId
   if (!imports.has(rawId)) {
     // Vite resolves an alias before impound sees the import.
-    const target = await resolveId(ctx, rawId, importer)
-    specifier = await findSpecifier(ctx, imports, importer, target)
+    const target = await resolveId(ctx, rawId, importer, caches.resolved)
+    specifier = await findSpecifier(ctx, imports, importer, target, caches)
   }
   let snippet: ImpoundSnippet | undefined
   const loc = specifier ? await locate(importer, specifier) : undefined
@@ -929,8 +1006,11 @@ function devEnvironment(ctx: unknown): DevEnvironment | undefined {
   return environment?.mode === 'dev' && environment.moduleGraph ? environment : undefined
 }
 
-/** Set while impound resolves an import for a report, and in the plugins which that runs. */
-const locating = new AsyncLocalStorage<true>()
+/**
+ * The module whose imports impound is resolving for a report, also in the plugins which that
+ * runs. Such a plugin can have Vite transform another module, whose imports are checked.
+ */
+const locating = new AsyncLocalStorage<string>()
 
 /** How long a report waits for other imports. One can itself wait for the importer's request. */
 const RESOLVE_TIMEOUT = 1000
@@ -940,22 +1020,24 @@ function locationsOf(file: string, source: DevSource): Map<string, ImportLocatio
 }
 
 /**
- * Map a position in transformed code back to the original source. Without a sourcemap there
- * is no position to give, since the transformed one can point at an unrelated line. Neither
- * is there one when the code came from another file, such as one a plugin compiled.
+ * Map the position of an import in transformed code back to the original source. Without a
+ * sourcemap there is no position to give, since the transformed one can point at an unrelated
+ * line. Neither is there one when the code came from another file, such as one a plugin
+ * compiled, or when the import is not on that line, as after a plugin that returned no map.
  */
-function originalPosition(sourceMap: unknown, file: string, line: number, column: number): { line: number, column: number } | undefined {
+function originalPosition(sourceMap: unknown, file: string, specifier: string, { line, column }: { line: number, column: number }): { line: number, column: number } | undefined {
   if (!sourceMap) {
     return
   }
   try {
-    const original = originalPositionFor(new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0]), { line, column })
-    /* v8 ignore next 3 -- an import that came from the source is always covered by its map */
+    const tracer = new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0])
+    const original = originalPositionFor(tracer, { line, column })
     if (original.source == null) {
       return
     }
     const path = stripQuery(file)
-    if (original.source === path || resolve(path, '..', original.source) === resolve(path)) {
+    const text = sourceContentFor(tracer, original.source)?.split('\n')[original.line - 1]
+    if ((original.source === path || resolve(path, '..', original.source) === resolve(path)) && text?.includes(specifier) !== false) {
       return { line: original.line, column: original.column }
     }
   }
@@ -985,7 +1067,7 @@ async function enrichAndReportDev(
   const targetOf = (file: string, source: DevSource, specifier: string) => {
     let target = source.targets.get(specifier)
     if (!target) {
-      target = locating.run(true, () => environment.pluginContainer.resolveId(specifier, file))
+      target = locating.run(file, () => environment.pluginContainer.resolveId(specifier, file))
         .then(resolved => resolved?.id, () => undefined)
       source.targets.set(specifier, target)
     }
@@ -1008,26 +1090,33 @@ async function enrichAndReportDev(
   // Vite requests an import before it records the importer, so a module can be in the graph
   // without its importers. The source of one still being transformed tells what it imports.
   const pending = new Map<string, Set<string>>()
+  const settled = new Set<string>()
   await Promise.all(Array.from(idToModuleMap, async ([file, node]) => {
     const source = node.transformResult ? undefined : currentSource(node)
     if (!source) {
       return
     }
     const specifiers = new Set([...locationsOf(file, source).keys(), ...source.requested])
-    await Promise.all(Array.from(specifiers, async (specifier) => {
-      const target = await targetOf(file, source, specifier)
+    const targets = await Promise.all(Array.from(specifiers, specifier => targetOf(file, source, specifier)))
+    for (const target of targets) {
       if (target) {
         pending.set(target, (pending.get(target) ?? new Set()).add(file))
       }
-    }))
+    }
+    if (!node.invalidationState && targets.every(Boolean)) {
+      settled.add(file)
+    }
   }))
 
-  // Vite rewrites a module's importers on every transform, so the chain follows edits, and
-  // a module nothing imports is where the browser or runner started.
+  // Vite rewrites a module's importers on every successful transform, so the chain follows
+  // edits, and a module nothing imports is where the browser or runner started. Until then,
+  // or after a failed one, the graph still has what a changed module used to import.
   const parents = (id: string) => {
     const importers = new Set(pending.get(id))
     for (const node of idToModuleMap.get(id)!.importers) {
-      importers.add(node.id!)
+      if (!settled.has(node.id!)) {
+        importers.add(node.id!)
+      }
     }
     return importers
   }
@@ -1042,18 +1131,21 @@ async function enrichAndReportDev(
     if (!found) {
       return { file }
     }
-    const [specifier, { line, column }] = found
-    return { file, import: specifier, ...originalPosition(source!.sourceMap, file, line, column) }
+    const [specifier, location] = found
+    return { file, import: specifier, ...originalPosition(source!.sourceMap, file, specifier, location) }
   }))
 
   let loc = locationsOf(importer, source).get(rawId)
+  let specifier = rawId
   if (!loc) {
     // Vite replaces an alias before impound sees the import, also when no such file exists.
     const target = await targetOf(importer, source, rawId) ?? rawId
-    loc = (await findImport(importer, source, target))?.[1]
+    const found = await findImport(importer, source, target)
+    loc = found?.[1]
+    specifier = found?.[0] ?? target
   }
 
-  violation.generatedSnippet = !loc || !originalPosition(source.sourceMap, importer, loc.line, loc.column)
+  violation.generatedSnippet = !loc || !originalPosition(source.sourceMap, importer, specifier, loc)
 
   // Only the lazy path leaves errorFn unset.
   reportViolation(violation, trace, loc && snippetFor(source, loc), cwd, violation.errorFn!, violation.warnedMessages, {
@@ -1080,20 +1172,30 @@ function exposeInStats(compilation: NativeCompilation, structured: Map<string, E
   })
 }
 
-let instances = 0
+// One counter per compiler, so a proxy id is the same when a build is restored from its
+// cache in another process. Without a compiler, as on rsbuild, the order of instances is used.
+const instances = new WeakMap<object, number>()
+let unattachedInstances = 0
 
 export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta) => {
   const matchers = 'matchers' in globalOptions ? globalOptions.matchers : [globalOptions]
   // 'eager' collects the graph during transform, 'lazy' reads the bundler's at buildEnd.
   // webpack and rspack have their graph ready on every build, in watch mode too, so both
-  // modes read it there.
-  const nativeBuilder = meta.framework === 'webpack' || meta.framework === 'rspack'
+  // modes read it there. rsbuild runs rspack underneath.
+  const nativeBuilder = meta.framework === 'webpack' || meta.framework === 'rspack' || meta.framework === 'rsbuild'
   const traceMode: 'off' | 'eager' | 'lazy' = globalOptions.trace === 'lazy' || (nativeBuilder && globalOptions.trace === true)
     ? 'lazy'
     : globalOptions.trace === true ? 'eager' : 'off'
   const traceEnabled = traceMode !== 'off'
   const nativeTrace = traceEnabled && nativeBuilder
-  const instance = instances++
+  // The compiler a build is restored from cache shares, so the ids in it stay the same.
+  // A unit test can call the factory without one.
+  const { webpack, rspack } = meta as { webpack?: { compiler: object }, rspack?: { compiler: object } }
+  const compiler = meta.framework === 'webpack' ? webpack?.compiler : meta.framework === 'rspack' ? rspack?.compiler : undefined
+  const instance = compiler ? (instances.get(compiler) ?? 0) : unattachedInstances++
+  if (compiler) {
+    instances.set(compiler, instance + 1)
+  }
   const maxTraceDepth = globalOptions.maxTraceDepth ?? 20
   const structuredErrors = !!globalOptions.structuredErrors && STRUCTURED_FRAMEWORKS.has(meta.framework)
 
@@ -1190,11 +1292,26 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     return (cachedEagerGraph ??= eagerGraph(moduleImports, resolvedImports, entries, cwd))
   }
 
+  // In rsbuild, unplugin does not call the plugin's rspack hook, so the compiler is reached
+  // through the config it builds.
+  const reportNative: Omit<UnpluginOptions, 'name'> = meta.framework === 'rsbuild'
+    ? {
+        rsbuild: {
+          setup(api: RsbuildApi) {
+            api.modifyRspackConfig((config) => {
+              config.plugins.push({ apply: reportNativeViolations })
+            })
+          },
+        },
+      }
+    : { webpack: reportNativeViolations, rspack: reportNativeViolations }
+
   const plugins: UnpluginOptions[] = [{
     name: 'impound',
     enforce: 'pre' as const,
-    // Reports any violation still held once the build's graph is complete.
-    ...(nativeTrace ? { webpack: reportNativeViolations, rspack: reportNativeViolations } : traceEnabled ? { buildEnd: reportHeldViolations } : {}),
+    // Reports any violation still held once the build's graph is complete. In rsbuild the
+    // rspack hook is not called, so the compiler is reached through its config.
+    ...(nativeTrace ? reportNative : traceEnabled ? { buildEnd: reportHeldViolations } : {}),
     load: {
       filter: { id: PROXY_ID_RE },
       handler(id: string) {
@@ -1211,7 +1328,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
       if (PROXY_ID_RE.test(id)) {
         return id
       }
-      if (locating.getStore() || resolveOptions?.custom?.impound?.locate) {
+      if ((importer && locating.getStore() === importer) || resolveOptions?.custom?.impound?.locate) {
         return
       }
       if (!importer) {
@@ -1348,7 +1465,14 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
 
         if (matched) {
           // The id carries what was denied, for `deniedImports` to read back from the graph.
-          const proxyId = nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
+          // rspack's child compilers, unlike webpack's, do not inherit virtual modules, so the
+          // proxy would not resolve there: a real mock file stands in.
+          const context = (this as UnpluginBuildContext | undefined)?.getNativeBuildContext?.()
+          const child = context?.framework === 'rspack'
+            && (context.compilation.compiler as { isChild: () => boolean }).isChild()
+          const proxyId = child
+            ? nativeStub(nativeTrace ? `${instance}-${Buffer.from(rawId).toString('base64url')}` : undefined)
+            : nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
           return reported ? reported.then(() => proxyId) : proxyId
         }
       }
@@ -1523,7 +1647,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     const ctx = this as UnpluginBuildContext & Partial<LazyGraphContext> & { error?: (msg: string) => never }
     const graph = typeof ctx.getModuleInfo === 'function' ? ctx as LazyGraphContext : undefined
     // Violations cluster in the same files, so their chains overlap.
-    const cache = new Map<string, Map<string, ImportLocation>>()
+    const caches: LazyCaches = { imports: new Map(), resolved: new Map(), located: new Map(), files: new Map() }
 
     for (const violation of held) {
       const errorFn = violation.useConsoleError
@@ -1533,7 +1657,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
           : (error: string | Error) => { throw toError(error) }
 
       if (graph) {
-        await enrichAndReportLazy(graph, violation, maxTraceDepth, cwd, errorFn, cache)
+        await enrichAndReportLazy(graph, violation, maxTraceDepth, cwd, errorFn, caches)
       }
       else {
         // esbuild exposes no module graph, so there is no chain or snippet to add.
@@ -1545,7 +1669,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
   /** Report from webpack's and rspack's graph, before they concatenate modules in it. */
   function reportNativeViolations(compiler: unknown): void {
     const { hooks, inputFileSystem } = compiler as NativeCompiler
-    hooks.thisCompilation.tap('impound', (compilation) => {
+    hooks.compilation.tap('impound', (compilation) => {
       const structured = new Map<string, Error>()
       if (structuredErrors) {
         exposeInStats(compilation, structured)
@@ -1573,8 +1697,11 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         })
         const check = plugins[0]!.resolveId as (rawId: string, importer: string) => void
 
-        for (const { importer, module, rawId, specifier } of denied) {
-          const key = nativeKey(importer, rawId)
+        for (const { importer, named, module, rawId, specifier } of denied) {
+          // A `matchResource` is what the bundler passed as the importer, so the violation is
+          // held under that name, while the module itself is the real file.
+          const keys = [nativeKey(importer, rawId), named && nativeKey(named, rawId)]
+          const key = keys.find((key): key is string => !!key && pendingViolations.has(key)) ?? nativeKey(importer, rawId)
           if (!pendingViolations.has(key)) {
             // The bundler did not ask about this one, so match it now.
             check(rawId, importer)

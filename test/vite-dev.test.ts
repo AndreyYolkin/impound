@@ -481,6 +481,68 @@ describe('trace mode on a vite dev server', () => {
     expect(positions(violations[0])).toEqual([step, 'src/a.js'])
   })
 
+  it.each([
+    ['fewer', (code: string) => code.slice(code.indexOf('import'))],
+    ['more', (code: string) => `${'// added\n'.repeat(20)}${code}`],
+  ])('gives no position after a plugin that returns %s lines without a map', async (_, transform) => {
+    const compile: Plugin = {
+      name: 'compile',
+      enforce: 'pre',
+      transform: (code, id) => id.endsWith('e.js') ? transform(code) : undefined,
+    }
+    const { violations, load } = await devServer({
+      'src/e.js': 'const one = 1\nconst two = 2\n\nimport "./a.js"\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [compile])
+    await load('/src/e.js', '/src/a.js')
+
+    expect(violations[0]?.trace?.[0]).toEqual({ file: join(root!, 'src/e.js'), import: './a.js' })
+  })
+
+  it('checks a module that a plugin has Vite transform to resolve an import', async () => {
+    // Vite resolves the import once, and impound once more for the report.
+    let pages = 0
+    const registry: Plugin = {
+      name: 'registry',
+      async resolveId(id) {
+        if (id === '#registry') {
+          await server!.environments.client.transformRequest(`/src/page${++pages}.js`)
+          return join(root!, 'src/registry.js')
+        }
+      },
+    }
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "./secret.js"\nimport "#registry"\n',
+      'src/page1.js': 'import "./secret.js"\n',
+      'src/page2.js': 'import "./secret.js"\n',
+      'src/registry.js': '',
+      'src/secret.js': '',
+    }, {}, [registry])
+    await load('/src/e.js')
+
+    expect(violations.map(violation => violation.importer).sort()).toEqual(['src/e.js', 'src/page1.js', 'src/page2.js'])
+  })
+
+  it('does not take an import that a failed module no longer has', async () => {
+    const { violations, load, edit } = await devServer({
+      'src/e.js': 'import "./a.js"\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/b.js': 'import "./a.js"\n',
+      'src/secret.js': '',
+    }, { error: true })
+    await load('/src/e.js')
+    await expect(load('/src/a.js')).rejects.toThrow('Server-only')
+    expect(chain(violations[0])).toEqual(['src/e.js', 'src/a.js'])
+
+    edit('src/e.js', 'import "./secret.js"\nimport "./b.js"\n')
+    await expect(load('/src/e.js')).rejects.toThrow('Server-only')
+    await load('/src/b.js')
+    await expect(load('/src/a.js')).rejects.toThrow('Server-only')
+
+    expect(positions(violations.at(-1))).toEqual(['src/e.js:2:8', 'src/b.js:1:8', 'src/a.js'])
+  })
+
   it('gives no position in a changed importer while Vite loads it again', async () => {
     let load: (() => void) | undefined
     const pause: Plugin = {
