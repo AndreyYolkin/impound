@@ -201,6 +201,72 @@ describe('trace mode on a vite dev server', () => {
     expect(message).toContain('src/e.js:1:8 (entry)')
   })
 
+  it('follows an import a later plugin adds before Vite records it', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'export {}\n',
+      'src/slow.js': '',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [
+      { name: 'slow', enforce: 'pre', resolveId: async id => id.includes('slow') ? void await new Promise(resolve => setTimeout(resolve, 50)) : undefined },
+      append('e.js', 'import "./a.js"\nimport "./slow.js"'),
+    ])
+    await load('/src/e.js')
+    await vi.waitFor(() => expect(violations).toHaveLength(1))
+
+    expect(violations[0]!.trace).toEqual([{ file: join(root!, 'src/e.js') }, { file: join(root!, 'src/a.js') }])
+  })
+
+  it('follows an import that another plugin resolves', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "#first"\nimport "./refused.js"\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [{
+      name: 'resolve',
+      enforce: 'pre',
+      async resolveId(id) {
+        if (id === '#first') {
+          return join(root!, 'src/a.js')
+        }
+        if (id === './refused.js') {
+          await new Promise(resolve => setTimeout(resolve, 50))
+          throw new Error('Refused')
+        }
+      },
+    }])
+    await expect(load('/src/e.js')).rejects.toThrow('Refused')
+    await vi.waitFor(() => expect(violations).toHaveLength(1))
+
+    expect(positions(violations[0])).toEqual(['src/e.js:1:8', 'src/a.js'])
+  })
+
+  it('reports once when a plugin resolves the denied import again', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [{
+      name: 'again',
+      enforce: 'post',
+      resolveId(id) {
+        return id.includes('secret') ? this.resolve(id, join(root!, 'src/other.js'), { skipSelf: true }) : undefined
+      },
+    }])
+    await load('/src/e.js')
+
+    expect(violations.map(info => info.importer)).toEqual(['src/e.js'])
+  })
+
+  it('reports every pattern an import of a missing file matches', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "@/secret"\n',
+    }, { patterns: [[/secret/, 'First'], [/secret/, 'Second']] } as Partial<ImpoundOptions>, [], true)
+    await load('/src/e.js')
+
+    expect(violations.map(info => info.message.split(' [')[0])).toEqual(['First', 'Second'])
+    expect(violations[0]!.snippet).toMatchObject({ line: 1, column: 8 })
+  })
+
   it('keeps a chain after an entry becomes part of an import cycle', async () => {
     const { violations, load, edit } = await devServer({
       'main.js': 'import \'./router.js\'\nexport const app = {}\n',
@@ -376,7 +442,7 @@ describe('trace mode on a vite dev server', () => {
     expect(violations[0]?.trace?.[0]).toMatchObject({ import: '@/right/foo', line: 3 })
   })
 
-  it('gives no position to a virtual import when a later plugin adds an import', async () => {
+  it('locates a virtual import when a later plugin adds an import', async () => {
     const virtual: Plugin = {
       name: 'virtual',
       resolveId: id => id === 'virtual:b' ? '\0module/b' : undefined,
@@ -389,7 +455,7 @@ describe('trace mode on a vite dev server', () => {
     }, {}, [virtual, append('e.js', 'import "./helper.js"')])
     await load('/src/e.js', 'virtual:b')
 
-    expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js') }, { file: '\0module/b' }])
+    expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js'), import: 'virtual:b', line: 1, column: 8 }, { file: '\0module/b' }])
   })
 
   it('gives no position when the code came from another file', async () => {
@@ -437,7 +503,7 @@ describe('trace mode on a vite dev server', () => {
       enforce: 'pre',
       async resolveId(id) {
         if (added && id.includes('slow')) {
-          await reported
+          await new Promise(resolve => setTimeout(resolve, 50))
         }
       },
     }
@@ -481,16 +547,16 @@ describe('trace mode on a vite dev server', () => {
     expect(violations[0]!.snippet).toBeUndefined()
   })
 
-  it('omits a snippet when two aliases could match the same denied target', async () => {
+  it('shows a denied import when two aliases load the same module', async () => {
     const { violations, load } = await devServer({
       'src/e.ts': 'import \'./b.ts\'\n',
-      'src/b.ts': 'import \'~/secret\'\nimport \'@/secret\'\n',
+      'src/b.ts': '// Both load the same module\nimport \'~/secret\'\nimport \'@/secret\'\n',
       'src/secret.ts': 'export const s = 1\n',
     }, {}, [], true)
     await load('/src/e.ts', '/src/b.ts')
 
     expect(violations).toHaveLength(2)
-    expect(violations.every(info => info.snippet === undefined)).toBe(true)
+    expect(violations.map(info => info.snippet?.line)).toEqual([2, 2])
   })
 
   it('locates an alias when a later plugin adds an import', async () => {

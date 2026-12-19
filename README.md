@@ -89,7 +89,8 @@ collected from other modules so traces can reach the entry point.
 On a Vite dev server, `trace: true` reads Vite's module graph instead of recording a
 separate graph. It keeps transformed source for modules in that graph, reads available
 sourcemaps for modules covered by `include`, and parses the import chain only when a
-violation is reported. Vite refreshes graph edges when affected modules are requested
+violation is reported. It then asks Vite to resolve the imports in that chain, so aliases
+and other plugins are followed. Vite refreshes graph edges when affected modules are requested
 and transformed after an edit. If an importer is hard-invalidated, its old import
 position is omitted from the trace until it is transformed again. Positions in the chain
 point at original source, so a step outside `include`, which has no sourcemap, is listed
