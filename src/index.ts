@@ -612,7 +612,7 @@ interface NativeCompilation {
     finishModules: { tapPromise: (name: string, fn: () => Promise<void>) => void }
     statsFactory: {
       tap: (name: string, fn: (factory: {
-        hooks: { extract: { for: (type: 'error') => { tap: (name: string, fn: (object: object, error: string | Error) => void) => void } } }
+        hooks: { extract: { for: (type: 'error') => { tap: (options: { name: string, stage: number }, fn: (object: object, error: string | Error) => void) => void } } }
       }) => void) => void
     }
   }
@@ -1067,12 +1067,13 @@ function enrichAndReportDev(
  */
 function exposeInStats(compilation: NativeCompilation, structured: Map<string, Error>): void {
   compilation.hooks.statsFactory.tap('impound', (factory) => {
-    factory.hooks.extract.for('error').tap('impound', (object, error) => {
+    // After the bundler's own, which sets the message. rspack adds a mark and colors to it.
+    factory.hooks.extract.for('error').tap({ name: 'impound', stage: 100 }, (object, error) => {
       // A plugin can also report a string, which has no stack.
       const found = structured.get((error as Error).stack!)
       if (found) {
-        const { name, fix, sources, trace, snippet } = found as Error & Record<string, unknown>
-        Object.assign(object, { name, fix, sources, trace, snippet })
+        const { name, message, fix, sources, trace, snippet } = found as Error & Record<string, unknown>
+        Object.assign(object, { name, message, fix, sources, trace, snippet })
       }
     })
   })

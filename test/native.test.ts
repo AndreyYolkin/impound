@@ -238,8 +238,7 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
         expect(others).toEqual([])
         expect(error).toMatchObject({
           name: 'ImpoundError',
-          // rspack adds a mark before every message and a line break after it
-          message: expect.stringMatching(/Denied \[importing `.*secret\.js` from `b\.js`\]\s*$/),
+          message: expect.stringMatching(/^Denied \[importing `.*secret\.js` from `b\.js`\]$/),
           fix: 'Use something else',
           sources: [`b.js:${line}:21`, 'a.js:2:20', 'entry.js:1:20'],
           trace: violations[0]!.trace,
