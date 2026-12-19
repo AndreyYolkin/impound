@@ -533,6 +533,19 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
       })
     })
 
+    it('pair a line with the file it was found in', async () => {
+      const { stats } = await build(name, {
+        'entry.js': 'import "./virt.js!=!./id.cjs!./mid.txt"\n',
+        'id.cjs': 'module.exports = code => code\n',
+        'mid.txt': 'import "./secret.js"\n',
+        'secret.js': '',
+      }, { ...options, include: [/virt\.js$/] })
+
+      const [error] = stats().toJson({ all: false, errors: true }).errors!
+      // The import is in mid.txt, which the bundler calls virt.js
+      expect((error as { sources?: string[] }).sources![0]).toBe('virt.js')
+    })
+
     it('give no line for an import a loader adds', async () => {
       const { stats } = await build(name, {
         'entry.js': 'console.log(1)\n',

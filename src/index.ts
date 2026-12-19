@@ -1742,7 +1742,9 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
                   }
                   compilation.errors.push(toError(error))
                 }
-            reportViolation({ ...violation, generatedSnippet: !loc?.original }, trace(module, maxTraceDepth), snippet, cwd, errorFn, violation.warnedMessages)
+            // The importer's own line is only paired with its name when both come from the
+            // same file: a `matchResource` names another one.
+            reportViolation({ ...violation, generatedSnippet: !loc?.original || (!!named && named !== importer) }, trace(module, maxTraceDepth), snippet, cwd, errorFn, violation.warnedMessages)
           }
         }
       })
