@@ -307,6 +307,37 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     expect(chain()?.[0]).toBe('entry.js:1:8')
   })
 
+  it('reports a violation in a child compilation', async () => {
+    const { errors } = await build(name, {
+      'entry.js': 'console.log(1)\n',
+      'tpl.js': 'import "./mid.js"\n',
+      'mid.js': 'import "./secret.js"\n',
+      'secret.js': '',
+    }, { error: true }, root => ({
+      plugins: [{
+        apply(compiler: any) {
+          compiler.hooks.make.tapAsync('child', (compilation: any, callback: (error?: Error) => void) => {
+            const child = compilation.createChildCompiler('child', { filename: 'tpl.out.js' }, [])
+            const { EntryPlugin } = compiler.webpack ?? compiler.rspack
+            new EntryPlugin(root, './tpl.js', { name: 'tpl' }).apply(child)
+            child.runAsChild((error: Error | null, entries: unknown, childCompilation: any) => {
+              if (error) {
+                return callback(error)
+              }
+              for (const childError of childCompilation.errors) {
+                compilation.errors.push(childError)
+              }
+              callback()
+            })
+          })
+        },
+      }],
+    }))
+
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('Denied [importing `secret.js` from `mid.js`]')
+  })
+
   it('reports an import once when two instances deny it', async () => {
     const { errors } = await build(name, files, [{}, {}])
     expect(errors).toHaveLength(1)

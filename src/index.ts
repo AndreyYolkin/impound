@@ -3,6 +3,9 @@ import type { SourceMap } from 'rollup'
 import type { UnpluginBuildContext, UnpluginContext, UnpluginOptions } from 'unplugin'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Buffer } from 'node:buffer'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
@@ -12,8 +15,9 @@ import { createFilter } from 'unplugin-utils'
 
 const PROXY_ID = '\0impound:proxy'
 const PROXY_ID_RE = /^\0impound:proxy(?:\?|$)/
-// `\0impound:proxy?<instance>-<denied id>` as unplugin names it on webpack and rspack
-const NATIVE_PROXY_RE = /%00impound%3Aproxy%3F(\d+)-([\w-]+)$/
+// `\0impound:proxy?<instance>-<denied id>` as unplugin names it on webpack and rspack,
+// or the file a child compilation gets instead, which does not inherit virtual modules
+const NATIVE_PROXY_RE = /(?:%00impound%3Aproxy%3F|impound-proxy-)(\d+)-([\w-]+)(?:\.cjs)?$/
 // The directories unplugin keeps virtual modules in on webpack and on rspack
 const NATIVE_VIRTUAL_RE = /[\\/](?:_virtual_|node_modules[\\/]\.virtual[\\/](?:\d+[\\/])?)([^\\/]+)$/
 
@@ -42,6 +46,26 @@ function createMock(name, overrides = {}) {
 `.trim()
 const PROXY_CODE = `${PROXY_FACTORY_CODE}\nexport default createMock("mock");`
 const NATIVE_PROXY_CODE = `${PROXY_FACTORY_CODE}\nmodule.exports = createMock("mock");`
+
+/**
+ * A real mock module for rspack's child compilers, which do not inherit the virtual modules
+ * a proxy lives in, so it would not resolve there. The name carries what was denied, as the
+ * proxy's does, and unplugin only keeps an id virtual when the file itself does not exist.
+ */
+let nativeStubDir: string | undefined
+const nativeStubs = new Set<string>()
+function nativeStub(name?: string): string {
+  if (!nativeStubDir) {
+    nativeStubDir = mkdtempSync(join(tmpdir(), 'impound-'))
+    process.once('exit', () => rmSync(nativeStubDir!, { recursive: true, force: true }))
+  }
+  const file = join(nativeStubDir, `impound-proxy${name ? `-${name}` : ''}.cjs`)
+  if (!nativeStubs.has(file)) {
+    nativeStubs.add(file)
+    writeFileSync(file, NATIVE_PROXY_CODE)
+  }
+  return file
+}
 
 export interface ImpoundTraceStep {
   /** The file path in this step of the import chain. */
@@ -528,7 +552,9 @@ interface NativeCompilation {
   hooks: { finishModules: { tapPromise: (name: string, fn: () => Promise<void>) => void } }
 }
 interface NativeCompiler {
-  hooks: { thisCompilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
+  // `compilation`, unlike `thisCompilation`, is also tapped in child compilers, which a
+  // plugin such as html-webpack-plugin creates.
+  hooks: { compilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
   inputFileSystem?: { readFileSync?: (path: string) => string | { toString: () => string } } | null
 }
 
@@ -1207,7 +1233,14 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
 
         if (matched) {
           // The id carries what was denied, for `deniedImports` to read back from the graph.
-          const proxyId = nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
+          // rspack's child compilers, unlike webpack's, do not inherit virtual modules, so the
+          // proxy would not resolve there: a real mock file stands in.
+          const context = (this as UnpluginBuildContext | undefined)?.getNativeBuildContext?.()
+          const child = context?.framework === 'rspack'
+            && (context.compilation.compiler as { isChild?: () => boolean }).isChild?.()
+          const proxyId = child
+            ? nativeStub(nativeTrace ? `${instance}-${Buffer.from(rawId).toString('base64url')}` : undefined)
+            : nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
           return reported ? reported.then(() => proxyId) : proxyId
         }
       }
@@ -1404,7 +1437,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
   /** Report from webpack's and rspack's graph, before they concatenate modules in it. */
   function reportNativeViolations(compiler: unknown): void {
     const { hooks, inputFileSystem } = compiler as NativeCompiler
-    hooks.thisCompilation.tap('impound', (compilation) => {
+    hooks.compilation.tap('impound', (compilation) => {
       compilation.hooks.finishModules.tapPromise('impound', async () => {
         const denied = [...deniedImports(compilation, instance)]
         if (denied.length === 0) {
