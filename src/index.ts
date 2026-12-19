@@ -739,48 +739,81 @@ function devGraphContext(graph: DevModuleGraph, sources: WeakMap<DevModuleNode, 
   }
 }
 
+/** Whether the last name in a specifier (`~/a`, `./dir`, `virtual:x`) is also in the module id. */
+function sharesName(specifier: string, id: string): boolean {
+  const name = stripQuery(specifier).replace(/\.\w+$/, '').match(/[\w-]+$/)?.[0]
+  return !!name && stripQuery(id).split(/[^\w-]+/).includes(name)
+}
+
+/**
+ * Map a position in transformed code back to the original source. Without a sourcemap there
+ * is no position to give, since the transformed one can point at an unrelated line.
+ */
+function originalPosition(sourceMap: unknown, line: number, column: number): { line: number, column: number } | undefined {
+  if (!sourceMap) {
+    return
+  }
+  try {
+    const original = originalPositionFor(new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0]), { line, column })
+    /* v8 ignore next 3 -- an import that came from the source is always covered by its map */
+    if (original.line == null) {
+      return
+    }
+    return { line: original.line, column: original.column }
+  }
+  /* v8 ignore next 3 -- Vite has already combined the map, so it parses */
+  catch {
+    // Leave the step unlocated
+  }
+}
+
 /**
  * Vite records resolved imports in source order. When that order still matches the
  * transform snapshot, use it to recover the original specifier of an alias or virtual
  * edge. A post-transform addition makes the counts differ, so leave that edge unlocated.
+ * An addition can also make up for an import Vite leaves out, such as a second specifier
+ * for the same module, so the names have to agree as well.
  */
 function devTraceGraph(
   context: LazyGraphContext,
   graph: DevModuleGraph,
+  sources: WeakMap<DevModuleNode, DevSource>,
   cwd: string | undefined,
   cache: Map<string, Map<string, ImportLocation>>,
 ): TraceGraph {
   const base = lazyGraph(context, cwd, cache)
+
+  function importByOrder(node: DevModuleNode, file: string, next: string) {
+    const code = context.getModuleInfo(file)?.code
+    /* v8 ignore next 3 -- an importer edge normally has transformed code */
+    if (!code) {
+      return
+    }
+    const imports = [...lexImports(cache, file, code)]
+    const resolved = [...node.importedModules]
+    if (imports.length !== resolved.length) {
+      return
+    }
+    const match = imports[resolved.findIndex(module => module.id === next)]
+    if (match && sharesName(match[0], next)) {
+      return { specifier: match[0], line: match[1].line, column: match[1].column }
+    }
+  }
+
   return {
     ...base,
     importOf(file, next) {
       const node = graph.getModuleById(file)
       // The graph can still contain an old edge until Vite transforms a changed
       // importer again. Its previous source must not supply a location for it.
-      if (node?.invalidationState === 'HARD_INVALIDATED') {
+      if (!node || node.invalidationState === 'HARD_INVALIDATED') {
         return
       }
-      const direct = base.importOf(file, next)
-      if (direct) {
-        return direct
+      const edge = base.importOf(file, next) ?? importByOrder(node, file, next)
+      return edge && {
+        specifier: edge.specifier,
+        ...originalPosition(sources.get(node)?.sourceMap, edge.line!, edge.column!),
       }
-      const code = context.getModuleInfo(file)?.code
-      /* v8 ignore next 3 -- an importer edge normally has both a node and transformed code */
-      if (!node || !code) {
-        return
-      }
-      const imports = [...lexImports(cache, file, code)]
-      const resolved = [...node.importedModules]
-      if (imports.length !== resolved.length) {
-        return
-      }
-      const index = resolved.findIndex(module => module.id === next)
-      /* v8 ignore next 3 -- the parent edge comes from this same importedModules set */
-      if (index === -1) {
-        return
-      }
-      const [specifier, loc] = imports[index]!
-      return { specifier, line: loc.line, column: loc.column }
     },
   }
 }
@@ -799,7 +832,7 @@ function enrichAndReportDev(
 ): void {
   const cache = new Map<string, Map<string, ImportLocation>>()
   const context = devGraphContext(graph, sources)
-  const trace = buildTrace(devTraceGraph(context, graph, cwd, cache), violation.importer, maxTraceDepth, true)
+  const trace = buildTrace(devTraceGraph(context, graph, sources, cwd, cache), violation.importer, maxTraceDepth, true)
 
   let snippet: ImpoundSnippet | undefined
   const imports = lexImports(cache, violation.importer, source.code)

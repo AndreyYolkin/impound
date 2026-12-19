@@ -270,6 +270,50 @@ describe('trace mode on a vite dev server', () => {
     expect(violations[0]!.snippet?.text).toContain('> 4 | import { s } from \'~/secret\'')
   })
 
+  it('maps the positions of every step back to the original source', async () => {
+    const { violations, load } = await devServer({
+      'src/e.ts': 'interface A {\n  x: number\n}\n\nimport "./a"\nexport const v: A = { x: 1 }\n',
+      'src/a.ts': 'type B = string\n\nimport "@/b"\nexport const v: B = ""\n',
+      'src/b.ts': 'import "./secret"\n',
+      'src/secret.ts': 'export const secret = true\n',
+    }, {}, [], true)
+    await load('/src/e.ts', '/src/a.ts', '/src/b.ts')
+
+    expect(violations[0]?.trace?.map(step => [relative(root!, step.file), step.import, step.line])).toEqual([
+      ['src/e.ts', './a', 5],
+      ['src/a.ts', '@/b', 3],
+      ['src/b.ts', undefined, undefined],
+    ])
+  })
+
+  it('does not report a compiled position for a step outside the matcher', async () => {
+    const { violations, load } = await devServer({
+      'src/e.ts': 'interface A {\n  x: number\n}\n\nimport "./a"\nexport const v: A = { x: 1 }\n',
+      'src/a.ts': 'import "./secret"\n',
+      'src/secret.ts': 'export const secret = true\n',
+    }, { include: [/a\.ts$/] } as Partial<ImpoundOptions>)
+    await load('/src/e.ts', '/src/a.ts')
+
+    expect(violations[0]?.trace).toEqual([
+      { file: join(root!, 'src/e.ts'), import: './a' },
+      { file: join(root!, 'src/a.ts') },
+    ])
+  })
+
+  it('does not name another import when a glob makes up for one Vite leaves out', async () => {
+    const { violations, load } = await devServer({
+      // Both `c` imports are one module in Vite's graph, and the glob adds one of its own.
+      'src/e.js': 'import "@/a"\nimport "@/c"\nimport "./c.js"\nexport const all = import.meta.glob("./g/*.js", { eager: true })\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/c.js': 'export const c = 1\n',
+      'src/g/z.js': 'export const z = 1\n',
+      'src/secret.js': 'export const secret = true\n',
+    }, {}, [], true)
+    await load('/src/e.js', '/src/a.js')
+
+    expect(positions(violations[0])).toEqual(['src/e.js', 'src/a.js'])
+  })
+
   it('omits a snippet when two aliases could match the same denied target', async () => {
     const { violations, load } = await devServer({
       'src/e.ts': 'import \'./b.ts\'\n',

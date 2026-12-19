@@ -91,7 +91,9 @@ separate graph. It keeps transformed source for modules in that graph, reads ava
 sourcemaps for modules covered by `include`, and parses the import chain only when a
 violation is reported. Vite refreshes graph edges when affected modules are requested
 and transformed after an edit. If an importer is hard-invalidated, its old import
-position is omitted from the trace until it is transformed again. Vite's experimental
+position is omitted from the trace until it is transformed again. Positions in the chain
+point at original source, so a step outside `include`, which has no sourcemap, is listed
+without one. Vite's experimental
 `bundledDev` mode does not populate the dev module graph, so violations there are
 reported at the bundle's `buildEnd`, before the server closes.
 
