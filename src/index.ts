@@ -1075,7 +1075,13 @@ function originalPosition(sourceMap: unknown, file: string, specifier: string, {
     }
     const path = stripQuery(file)
     const text = sourceContentFor(tracer, original.source)?.split('\n')[original.line - 1]
-    if ((original.source === path || resolve(path, '..', original.source) === resolve(path)) && text?.includes(specifier) !== false) {
+    // A map can name a source from the project root or relative to somewhere else, as Vite
+    // does, rather than next to the file: its last segments are what can be compared.
+    const tail = original.source.split('/').filter(part => part && part !== '..' && part !== '.').join('/')
+    const sameFile = original.source === path
+      || resolve(path, '..', original.source) === resolve(path)
+      || (tail !== '' && path.endsWith(`/${tail}`))
+    if (sameFile && text?.includes(specifier) !== false) {
       return { line: original.line, column: original.column }
     }
   }
@@ -1450,6 +1456,12 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
               : pattern(id, relativeImporter)
 
           if (usesImport) {
+            if ((resolveOptions as { scan?: boolean } | undefined)?.scan) {
+              // Vite's dependency scan resolves the import again for the page, so nothing is
+              // reported or held now.
+              matched = true
+              break
+            }
             formattedImporter ??= stripQuery(relativeImporter)
             const baseMessage = `${typeof usesImport === 'string' ? usesImport : (warning || 'Invalid import')} [importing \`${id}\` from \`${formattedImporter}\`]`
 
