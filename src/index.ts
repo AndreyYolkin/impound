@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
-import { basename, isAbsolute, join, relative } from 'pathe'
+import { isAbsolute, join, relative, resolve } from 'pathe'
 import { createUnplugin } from 'unplugin'
 import { createFilter } from 'unplugin-utils'
 
@@ -675,8 +675,6 @@ interface DevModuleNode {
   importers: Set<DevModuleNode>
   transformResult?: object | null
   invalidationState?: object | 'HARD_INVALIDATED'
-  lastInvalidationTimestamp: number
-  lastHMRTimestamp: number
 }
 interface DevEnvironment {
   mode?: string
@@ -691,18 +689,12 @@ interface DevEnvironment {
 
 /** What a transform leaves behind for a module, so a violation can be traced and shown. */
 interface DevSource extends ModuleSource {
-  /** When Vite had last invalidated the module. A later change makes this source outdated. */
-  invalidated: number
   /** The imports Vite asked impound about, which a later plugin can have added to the code. */
   requested: Set<string>
   /** Where the imports in the code are, once a violation needs them. */
   locations?: Map<string, ImportLocation>
   /** The module each import loads, once a violation needs it. */
   targets: Map<string, Promise<string | undefined>>
-}
-
-function lastInvalidation(node: DevModuleNode): number {
-  return Math.max(node.lastInvalidationTimestamp, node.lastHMRTimestamp)
 }
 
 /** A Vite dev server keeps a live module graph, which the eager path reads instead of its own. */
@@ -724,7 +716,7 @@ function locationsOf(file: string, source: DevSource): Map<string, ImportLocatio
 /**
  * Map a position in transformed code back to the original source. Without a sourcemap there
  * is no position to give, since the transformed one can point at an unrelated line. Neither
- * is there one when the code came from another file.
+ * is there one when the code came from another file, such as one a plugin compiled.
  */
 function originalPosition(sourceMap: unknown, file: string, line: number, column: number): { line: number, column: number } | undefined {
   if (!sourceMap) {
@@ -736,7 +728,8 @@ function originalPosition(sourceMap: unknown, file: string, line: number, column
     if (original.source == null) {
       return
     }
-    if (basename(original.source) === basename(stripQuery(file))) {
+    const path = stripQuery(file)
+    if (original.source === path || resolve(path, '..', original.source) === resolve(path)) {
       return { line: original.line, column: original.column }
     }
   }
@@ -783,7 +776,7 @@ async function enrichAndReportDev(
   // again. Its previous source must not supply a location for it.
   const currentSource = (node: DevModuleNode | undefined) => {
     const source = node && sources.get(node)
-    return source && (node.invalidationState !== 'HARD_INVALIDATED' || source.invalidated === lastInvalidation(node)) ? source : undefined
+    return node?.invalidationState === 'HARD_INVALIDATED' ? undefined : source
   }
 
   // Vite requests an import before it records the importer, so a module can be in the graph
@@ -1167,7 +1160,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         return
       }
       // Only an included module can be a violation's importer, so only it needs a sourcemap.
-      const source: DevSource = { code, invalidated: lastInvalidation(node), requested: new Set(), targets: new Map() }
+      const source: DevSource = { code, requested: new Set(), targets: new Map() }
       if (includedByAny(id) && getCombinedSourcemap) {
         Object.assign(source, readSourceMap(getCombinedSourcemap))
       }
@@ -1217,7 +1210,20 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         handler: traceTransform,
       },
       rollup: transformWithSourceMap,
-      vite: filteredTransformWithSourceMap,
+      vite: {
+        ...filteredTransformWithSourceMap,
+        load: {
+          // Vite is about to transform the module again, so what is known about it is outdated.
+          // Before other plugins, since one that loads the module ends the hook.
+          order: 'pre',
+          handler(id: string) {
+            const node = devEnvironment(this)?.moduleGraph.getModuleById(id)
+            if (node) {
+              devSources.delete(node)
+            }
+          },
+        },
+      },
       rolldown: filteredTransformWithSourceMap,
     }
     plugins.push(tracePlugin)
