@@ -612,9 +612,12 @@ function locateInSource(code: string, file: string, specifier: string): { line: 
     return loc
   }
   const statement = new RegExp(`\\b(?:from|import)\\s*\\(?\\s*(["'])${specifier.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&')}\\1`)
-  const lines = code.split('\n')
+  // Blank out comments, and skip strings so that a `/*` in a glob does not start one.
+  const lines = code
+    .replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, (match, quote) => quote ? match : match.replace(/./g, ' '))
+    .split('\n')
   for (const [index, line] of lines.entries()) {
-    const match = /^\s*(?:\/\/|\*|<!--)/.test(line) ? null : statement.exec(line)
+    const match = statement.exec(line)
     if (match) {
       return { line: index + 1, column: match.index + match[0].length - specifier.length - 1 }
     }
