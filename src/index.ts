@@ -3,7 +3,7 @@ import type { SourceMap } from 'rollup'
 import type { UnpluginBuildContext, UnpluginContext, UnpluginOptions } from 'unplugin'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
-import { isAbsolute, join, relative } from 'pathe'
+import { basename, isAbsolute, join, relative } from 'pathe'
 import { createUnplugin } from 'unplugin'
 import { createFilter } from 'unplugin-utils'
 
@@ -674,6 +674,8 @@ interface DevModuleNode {
   importedModules: Set<DevModuleNode>
   transformResult?: { code: string } | null
   invalidationState?: { code: string } | 'HARD_INVALIDATED'
+  lastInvalidationTimestamp: number
+  lastHMRTimestamp: number
 }
 interface DevModuleGraph {
   getModuleById: (id: string) => DevModuleNode | undefined
@@ -686,7 +688,14 @@ interface DevEnvironment {
 }
 
 /** What a transform leaves behind for a module, so a violation can render its snippet. */
-type DevSource = ModuleSource
+interface DevSource extends ModuleSource {
+  /** When Vite had last invalidated the module. A later change makes this source outdated. */
+  invalidated: number
+}
+
+function lastInvalidation(node: DevModuleNode): number {
+  return Math.max(node.lastInvalidationTimestamp, node.lastHMRTimestamp)
+}
 
 /** A Vite dev server keeps a live module graph, which the eager path reads instead of its own. */
 function devEnvironment(ctx: unknown): DevEnvironment | undefined {
@@ -710,7 +719,14 @@ function importPath(environment: DevEnvironment, file: string, specifier: string
 
 /** Whether `path` can load a module: as it is, without its extension or as a directory. */
 function canLoad(path: string, id: string): boolean {
-  return path === id || (id.startsWith(path) && /^(?:\/index)?\.\w+$/.test(stripQuery(id).slice(path.length)))
+  return path === id || (id.startsWith(path) && /^(?:\/index)?\.\w+$/.test(id.slice(path.length)))
+}
+
+/** Whether an import in `file` loads `id`, and could not load another of the `modules`. */
+function loads(environment: DevEnvironment, file: string, specifier: string, id: string, modules: Iterable<DevModuleNode>): boolean {
+  const path = importPath(environment, file, specifier)
+  return path === id || `\0${specifier}` === id
+    || (canLoad(path, id) && [...modules].every(other => other.id === id || !other.id || !canLoad(path, other.id)))
 }
 
 /** Whether the last name in a specifier (`~/a`, `./dir`, `virtual:x`) is also in the module id. */
@@ -721,19 +737,22 @@ function sharesName(specifier: string, id: string): boolean {
 
 /**
  * Map a position in transformed code back to the original source. Without a sourcemap there
- * is no position to give, since the transformed one can point at an unrelated line.
+ * is no position to give, since the transformed one can point at an unrelated line. Neither
+ * is there one when the code came from another file.
  */
-function originalPosition(sourceMap: unknown, line: number, column: number): { line: number, column: number } | undefined {
+function originalPosition(sourceMap: unknown, file: string, line: number, column: number): { line: number, column: number } | undefined {
   if (!sourceMap) {
     return
   }
   try {
     const original = originalPositionFor(new TraceMap(sourceMap as ConstructorParameters<typeof TraceMap>[0]), { line, column })
     /* v8 ignore next 3 -- an import that came from the source is always covered by its map */
-    if (original.line == null) {
+    if (original.source == null) {
       return
     }
-    return { line: original.line, column: original.column }
+    if (basename(original.source) === basename(stripQuery(file))) {
+      return { line: original.line, column: original.column }
+    }
   }
   /* v8 ignore next 3 -- Vite has already combined the map, so it parses */
   catch {
@@ -755,16 +774,15 @@ function devGraphContext(
   cache: Map<string, Map<string, ImportLocation>>,
 ): LazyGraphContext {
   function* pendingImporters(id: string): Generator<string> {
-    for (const [importer, node] of environment.moduleGraph.idToModuleMap) {
+    const modules = environment.moduleGraph.idToModuleMap
+    for (const [importer, node] of modules) {
       const source = node.transformResult ? undefined : sources.get(node)
-      if (!source || importer === id) {
+      if (!source || source.invalidated !== lastInvalidation(node) || importer === id) {
         continue
       }
-      for (const specifier of lexImports(cache, importer, source.code).keys()) {
-        if (canLoad(importPath(environment, importer, specifier), id) || `\0${specifier}` === id) {
-          yield importer
-          break
-        }
+      const specifiers = [...lexImports(cache, importer, source.code).keys()]
+      if (specifiers.some(specifier => loads(environment, importer, specifier, id, modules.values()))) {
+        yield importer
       }
     }
   }
@@ -809,12 +827,7 @@ function devTraceGraph(
     const imports = [...lexImports(cache, file, code)]
     const modules = [...node.importedModules]
 
-    // The path of an import, unless it can load another module of this file as well.
-    const byPath = imports.find(([specifier]) => {
-      const resolved = importPath(environment, file, specifier)
-      return resolved === next || `\0${specifier}` === next
-        || (canLoad(resolved, next) && modules.every(({ id }) => id === next || !id || !canLoad(resolved, id)))
-    })
+    const byPath = imports.find(([specifier]) => loads(environment, file, specifier, next, modules))
     if (byPath) {
       return byPath
     }
@@ -833,15 +846,16 @@ function devTraceGraph(
     ...lazyGraph(context, cwd, cache),
     importOf(file, next) {
       const node = environment.moduleGraph.getModuleById(file)
+      const source = node && sources.get(node)
       // The graph can still contain an old edge until Vite transforms a changed
       // importer again. Its previous source must not supply a location for it.
-      if (!node || node.invalidationState === 'HARD_INVALIDATED') {
+      if (!source || (node.invalidationState === 'HARD_INVALIDATED' && source.invalidated !== lastInvalidation(node))) {
         return
       }
       const [specifier, loc] = findImport(node, file, next) || []
       return specifier === undefined
         ? undefined
-        : { specifier, ...originalPosition(sources.get(node)?.sourceMap, loc!.line, loc!.column) }
+        : { specifier, ...originalPosition(source.sourceMap, file, loc!.line, loc!.column) }
     },
   }
 }
@@ -1197,7 +1211,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         return
       }
       // Only an included module can be a violation's importer, so only it needs a sourcemap.
-      const source: DevSource = { code }
+      const source: DevSource = { code, invalidated: lastInvalidation(node) }
       if (includedByAny(id) && getCombinedSourcemap) {
         Object.assign(source, readSourceMap(getCombinedSourcemap))
       }
