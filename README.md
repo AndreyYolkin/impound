@@ -110,7 +110,7 @@ import chains where that graph is available.
 |---|---|---|
 | Import chain | yes | yes when the bundler exposes a graph, including dynamic imports |
 | Code snippet | when the import position is available | when the graph and source are available |
-| Snippet shows | original source on webpack and rspack, or when available from a sourcemap, otherwise transformed source | original source on webpack and rspack, otherwise the code the bundler holds |
+| Snippet shows | original source on webpack and rspack, or when available from a sourcemap, otherwise transformed source | original source, or the bundler's code for a virtual module or an import a plugin added |
 | During transform | nothing on webpack and rspack; in Vite dev, retain source for graph modules; elsewhere parse modules; read sourcemaps within `include` | no separate graph collection |
 | Bundlers | all | all except esbuild |
 
@@ -127,6 +127,10 @@ ImpoundPlugin.vite({
 Lazy reads the graph through `getModuleInfo` on rollup, vite and rolldown, and through
 `compilation.moduleGraph` on webpack and rspack. esbuild exposes no module graph to a
 plugin, so there lazy reports the plain message with no chain or snippet.
+
+On rollup, vite and rolldown, lazy resolves the imports of the files in a chain again to
+tell which one leads to the next file, so `resolveId` hooks of other plugins run for them
+once more. It only does so for a violation.
 
 With `error: true`, a reported lazy violation fails the build; whether later violations
 are also reported depends on the bundler. With either mode, `onViolation` returning

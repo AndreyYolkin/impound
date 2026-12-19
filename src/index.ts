@@ -137,7 +137,6 @@ export interface ImpoundSharedOptions {
 export type ImpoundOptions = (ImpoundSharedOptions & ImpoundMatcherOptions) | (ImpoundSharedOptions & { matchers: ImpoundMatcherOptions[] })
 
 const RELATIVE_IMPORT_RE = /^\.\.?\//
-const EXTENSION_RE = /^\.[^./]+$/
 
 const BINARY_ASSET_RE = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|woff2?|[ot]tf|eot|mp[34]|webm|ogg|wav|flac|pdf|zip|gz|wasm)(?:\?.*)?$/i
 
@@ -530,8 +529,16 @@ interface LazyModuleInfo {
   dynamicImporters?: readonly string[]
   isEntry?: boolean
 }
+/** Marks a resolve by impound itself, which an alias plugin passes on when it resolves again. */
+interface ResolveOptions {
+  isEntry?: boolean
+  custom?: { impound?: { locate: boolean } }
+}
+
 interface LazyGraphContext {
   getModuleInfo: (id: string) => LazyModuleInfo | null | undefined
+  resolve?: (specifier: string, importer: string, options: ResolveOptions & { skipSelf: boolean }) => Promise<{ id: string } | null>
+  fs?: { readFile: (path: string, options: { encoding: 'utf8' }) => Promise<string> }
 }
 
 interface NativeModule {
@@ -610,30 +617,13 @@ function lazyGraph(
         return
       }
       const nextRelative = isAbsolute(next) && cwd ? relative(cwd, next) : next
-      const nextWithoutExtension = nextRelative.replace(/\.[^./]+$/, '')
-      let suffixMatch: { specifier: string, line: number, column: number } | undefined
-      let ambiguousSuffix = false
       for (const [specifier, loc] of lexImports(cache, file, code)) {
         const resolved = RELATIVE_IMPORT_RE.test(specifier) ? join(stripQuery(file), '..', specifier) : specifier
-        const extensionlessRelative = next.startsWith(`${resolved}.`) && EXTENSION_RE.test(next.slice(resolved.length))
-        const extensionlessAlias = !RELATIVE_IMPORT_RE.test(specifier)
-          && nextWithoutExtension !== nextRelative
-          && specifier.endsWith(`/${nextWithoutExtension}`)
-        if (resolved === next || resolved === nextRelative || specifier === nextRelative || extensionlessRelative) {
+        // The suffix match needs a path boundary, or `./data.js` matches `a.js`.
+        if (resolved === next || resolved === nextRelative || specifier === nextRelative || specifier.endsWith(`/${nextRelative}`)) {
           return { specifier, line: loc.line, column: loc.column }
         }
-        // A suffix cannot identify which alias resolved to this module when two
-        // imports have the same tail. Leave the edge unlocated in that case.
-        if (specifier.endsWith(`/${nextRelative}`) || extensionlessAlias) {
-          if (suffixMatch) {
-            ambiguousSuffix = true
-          }
-          else {
-            suffixMatch = { specifier, line: loc.line, column: loc.column }
-          }
-        }
       }
-      return ambiguousSuffix ? undefined : suffixMatch
     },
   }
 }
@@ -649,8 +639,8 @@ function nativeFile(module: NativeModule | null | undefined): string | undefined
 }
 
 /** Find an import in a file as it was written, which may not be plain JavaScript. */
-function locateInSource(code: string, file: string, specifier: string): { line: number, column: number } | undefined {
-  const loc = lexImports(new Map(), file, code).get(specifier)
+function locateInSource(code: string, imports: Map<string, ImportLocation>, specifier: string): { line: number, column: number } | undefined {
+  const loc = imports.get(specifier)
   if (loc) {
     return loc
   }
@@ -661,6 +651,37 @@ function locateInSource(code: string, file: string, specifier: string): { line: 
     if (match) {
       return { line: index + 1, column: match.index + match[0].length - specifier.length - 1 }
     }
+  }
+}
+
+interface LocatedImport {
+  code: string
+  line: number
+  column: number
+  /** Whether the position is one in the file, and not in code that was made from it. */
+  original: boolean
+}
+
+/**
+ * Locate an import of module `id` in `original`, its file as it is on disk, or else in the
+ * `compiled` code.
+ */
+function locateImport(
+  cache: Map<string, Map<string, ImportLocation>>,
+  id: string,
+  specifier: string,
+  original: string | undefined,
+  compiled: () => string | null | undefined,
+): LocatedImport | undefined {
+  const loc = original && locateInSource(original, lexImports(cache, `original:${stripQuery(id)}`, original), specifier)
+  if (loc) {
+    return { code: original, line: loc.line, column: loc.column, original: true }
+  }
+  // A virtual module, or an import the file does not have because a plugin or loader added it
+  const code = compiled()
+  const added = code && locateInSource(code, lexImports(cache, id, code), specifier)
+  if (added) {
+    return { code, line: added.line, column: added.column, original: original === undefined }
   }
 }
 
@@ -682,20 +703,9 @@ function nativeGraph({ moduleGraph, modules }: NativeCompilation, readFile: (fil
     }
   }
 
-  /** Where `file` has an import, and the code to show for it. */
-  function locate(file: string, module: NativeModule, specifier: string): { code: string, line: number, column: number, original: boolean } | undefined {
-    const original = readFile(file)
-    const loc = original && locateInSource(original, file, specifier)
-    if (loc) {
-      return { code: original, line: loc.line, column: loc.column, original: true }
-    }
-    // A virtual module, or an import the file does not have because a loader added it
-    const code = module.originalSource?.()?.source()?.toString()
-    const added = code && locateInSource(code, file, specifier)
-    if (added) {
-      return { code, line: added.line, column: added.column, original: original === undefined }
-    }
-  }
+  const locate = (file: string, module: NativeModule, specifier: string) =>
+    // The modules of one file have different code
+    locateImport(new Map(), file, specifier, readFile(file), () => module.originalSource?.()?.source()?.toString())
 
   const graph: TraceGraph = {
     * parents(file) {
@@ -746,6 +756,26 @@ function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: n
   }
 }
 
+/** The specifier in `file` that resolves to `target`, which an alias or a left out extension can hide. */
+async function findSpecifier(ctx: LazyGraphContext, imports: Map<string, ImportLocation>, file: string, target: string | undefined): Promise<string | undefined> {
+  // Resolving runs the other plugins, so start with the likeliest.
+  const specifiers = target ? [...imports.keys()].sort((a, b) => Number(sharesName(b, target)) - Number(sharesName(a, target))) : []
+  for (const specifier of specifiers) {
+    if ((await resolveId(ctx, specifier, file)) === target) {
+      return specifier
+    }
+  }
+}
+
+async function resolveId(ctx: LazyGraphContext, specifier: string, importer: string): Promise<string | undefined> {
+  try {
+    return (await ctx.resolve!(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }))?.id
+  }
+  catch {
+    // Another plugin refuses the import
+  }
+}
+
 /** Enrich a held violation once the bundler's graph is complete. Nothing was collected earlier. */
 async function enrichAndReportLazy(
   ctx: LazyGraphContext,
@@ -757,16 +787,54 @@ async function enrichAndReportLazy(
 ): Promise<void> {
   await whenLexerReady()
 
-  const trace = buildTrace(lazyGraph(ctx, cwd, cache), violation.importer, maxTraceDepth)
+  const { importer, rawId } = violation
+  const codeOf = (id: string) => ctx.getModuleInfo(id)?.code
+  const importsOf = (id: string) => lexImports(cache, id, codeOf(id) || '')
+  const locate = async (id: string, specifier: string) => {
+    const original = await ctx.fs?.readFile(stripQuery(id), { encoding: 'utf8' }).catch(() => undefined)
+    return locateImport(cache, id, specifier, original, () => codeOf(id))
+  }
 
+  const graph = lazyGraph(ctx, cwd, cache)
+  let trace: ImpoundTraceStep[]
   let snippet: ImpoundSnippet | undefined
-  const code = ctx.getModuleInfo(violation.importer)?.code
-  if (code) {
-    const loc = findImportLocation(lexImports(cache, violation.importer, code), violation.rawId, violation.id, violation.importer, cwd)
+
+  if (ctx.resolve) {
+    trace = []
+    const chain = buildTrace({ ...graph, importOf: () => undefined }, importer, maxTraceDepth)
+    for (const [index, { file }] of chain.entries()) {
+      const next = chain[index + 1]?.file
+      const previous = chain[index - 1]?.file
+      // The script of an SFC can be a module of its own, imported by the one for the file.
+      if (next && stripQuery(next) === stripQuery(file)) {
+        continue
+      }
+      const step: ImpoundTraceStep = { file: previous && stripQuery(previous) === stripQuery(file) ? stripQuery(file) : file }
+      const specifier = next && await findSpecifier(ctx, importsOf(file), file, next)
+      if (specifier) {
+        const loc = await locate(file, specifier)
+        Object.assign(step, { import: specifier }, loc?.original && { line: loc.line, column: loc.column })
+      }
+      trace.push(step)
+    }
+
+    const imports = importsOf(importer)
+    let specifier: string | undefined = rawId
+    if (!imports.has(rawId)) {
+      // Vite resolves an alias before impound sees the import.
+      const target = await resolveId(ctx, rawId, importer)
+      specifier = await findSpecifier(ctx, imports, importer, target)
+    }
+    const loc = specifier ? await locate(importer, specifier) : undefined
     if (loc) {
-      // Sourcemaps are only reachable inside a transform, so positions refer to the code
-      // the bundler holds.
-      snippet = { text: generateSnippet(code, loc.line, loc.column), line: loc.line, column: loc.column }
+      snippet = { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
+    }
+  }
+  else {
+    trace = buildTrace(graph, importer, maxTraceDepth)
+    const loc = findImportLocation(importsOf(importer), rawId, violation.id, importer, cwd)
+    if (loc) {
+      snippet = { text: generateSnippet(codeOf(importer)!, loc.line, loc.column), line: loc.line, column: loc.column }
     }
   }
 
@@ -1048,9 +1116,12 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         }
       },
     },
-    resolveId(this: UnpluginBuildContext & UnpluginContext, id: string, importer: string | undefined, resolveOptions?: { isEntry?: boolean }) {
+    resolveId(this: UnpluginBuildContext & UnpluginContext, id: string, importer: string | undefined, resolveOptions?: ResolveOptions) {
       if (PROXY_ID_RE.test(id)) {
         return id
+      }
+      if (resolveOptions?.custom?.impound?.locate) {
+        return
       }
       if (!importer) {
         if (traceMode === 'eager' && resolveOptions?.isEntry) {

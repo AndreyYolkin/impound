@@ -1496,7 +1496,7 @@ describe('trace mode (lazy)', () => {
     ])
   })
 
-  it('does not attribute an ambiguous alias to the wrong module', async () => {
+  it('tells apart two aliases with the same path', async () => {
     const files = {
       'entry.js': 'import "~/a"\nimport "@/a"',
       'other/a.js': 'export const other = true',
@@ -1520,7 +1520,7 @@ describe('trace mode (lazy)', () => {
     }])
 
     expect(violations).toHaveLength(1)
-    expect(violations[0]!.trace).toEqual([{ file: 'entry.js' }, { file: 'a.js' }])
+    expect(violations[0]!.trace).toEqual([{ file: 'entry.js', import: '@/a', line: 2, column: 8 }, { file: 'a.js' }])
   })
 
   it('reports under the same plugin name as eager mode', async () => {
