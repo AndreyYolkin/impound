@@ -129,8 +129,8 @@ export interface ImpoundSharedOptions {
   trace?: boolean | 'lazy'
   /**
    * Keep the error message to the violation and expose its trace, snippet and suggestions
-   * as fields for an overlay to render. Supported by Vite, Rollup and Rolldown when
-   * tracing is enabled; other bundlers retain the full text message.
+   * as fields for an overlay to render. Supported by Vite, Rollup, Rolldown, webpack and
+   * rspack when tracing is enabled; other bundlers retain the full text message.
    */
   structuredErrors?: boolean
   /**
@@ -143,7 +143,7 @@ export interface ImpoundSharedOptions {
 export type ImpoundOptions = (ImpoundSharedOptions & ImpoundMatcherOptions) | (ImpoundSharedOptions & { matchers: ImpoundMatcherOptions[] })
 
 const RELATIVE_IMPORT_RE = /^\.\.?\//
-const STRUCTURED_FRAMEWORKS = new Set(['vite', 'rollup', 'rolldown'])
+const STRUCTURED_FRAMEWORKS = new Set(['vite', 'rollup', 'rolldown', 'webpack', 'rspack'])
 const VIRTUAL_ID_RE = /^(?:\0|[a-z][\w+.-]*:(?![\\/]))/i
 
 const BINARY_ASSET_RE = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|woff2?|[ot]tf|eot|mp[34]|webm|ogg|wav|flac|pdf|zip|gz|wasm)(?:\?.*)?$/i
@@ -166,7 +166,8 @@ function stripQuery(id: string): string {
   return queryIndex === -1 ? id : id.slice(0, queryIndex)
 }
 
-type ErrorFn = (error: string | Error) => void
+/** `details` is the part of the report a structured error leaves out of its message. */
+type ErrorFn = (error: string | Error, details?: string) => void
 
 function toError(error: string | Error): Error {
   return typeof error === 'string' ? new Error(error) : error
@@ -184,6 +185,8 @@ interface PendingViolation {
   errorFn?: ErrorFn
   useConsoleError: boolean
   structuredErrors: boolean
+  /** The snippet shows code made from the file, so its line is not one in the file. */
+  generatedSnippet?: boolean
   warnedMessages: Set<string> | undefined
 }
 
@@ -509,16 +512,17 @@ function reportViolation(
 ): void {
   const { id, relativeImporter, options, suggestions } = violation
 
-  let message = violation.message
+  const details: string[] = []
   if (trace.length > 1) {
-    message += `\n\nTrace:\n${formatTrace(trace, cwd, markEntry)}`
+    details.push(`Trace:\n${formatTrace(trace, cwd, markEntry)}`)
   }
   if (snippet) {
-    message += `\n\nCode:\n${snippet.text}`
+    details.push(`Code:\n${snippet.text}`)
   }
   if (suggestions?.length) {
-    message += `\n\nSuggestions:\n${suggestions.map(s => `  - ${s}`).join('\n')}`
+    details.push(`Suggestions:\n${suggestions.map(s => `  - ${s}`).join('\n')}`)
   }
+  const message = [violation.message, ...details].join('\n\n')
 
   const violationInfo: ImpoundViolationInfo = {
     id,
@@ -537,7 +541,7 @@ function reportViolation(
       errorFn(message)
     }
     else {
-      errorFn(violationError(violation, violationInfo, cwd, viteDev))
+      errorFn(violationError(violation, violationInfo, cwd, viteDev), details.join('\n\n'))
     }
   }
 }
@@ -550,7 +554,7 @@ function violationError(violation: PendingViolation, info: ImpoundViolationInfo,
   const relativeImporter = stripQuery(violation.relativeImporter)
   const sources = VIRTUAL_ID_RE.test(importer)
     ? []
-    : [snippet ? `${relativeImporter}:${snippet.line}:${snippet.column + 1}` : relativeImporter]
+    : [snippet && !violation.generatedSnippet ? `${relativeImporter}:${snippet.line}:${snippet.column + 1}` : relativeImporter]
   for (const step of trace.slice(0, -1).reverse()) {
     if (VIRTUAL_ID_RE.test(step.file)) {
       continue
@@ -604,7 +608,14 @@ interface NativeCompilation {
   errors: Error[]
   modules: Iterable<NativeModule>
   moduleGraph: { getIncomingConnections: (module: NativeModule) => Iterable<NativeConnection> }
-  hooks: { finishModules: { tapPromise: (name: string, fn: () => Promise<void>) => void } }
+  hooks: {
+    finishModules: { tapPromise: (name: string, fn: () => Promise<void>) => void }
+    statsFactory: {
+      tap: (name: string, fn: (factory: {
+        hooks: { extract: { for: (type: 'error') => { tap: (name: string, fn: (object: object, error: string | Error) => void) => void } } }
+      }) => void) => void
+    }
+  }
 }
 interface NativeCompiler {
   hooks: { thisCompilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
@@ -879,6 +890,7 @@ async function enrichAndReportLazy(
     const loc = specifier ? await locate(importer, specifier) : undefined
     if (loc) {
       snippet = { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
+      violation.generatedSnippet = !loc.original
     }
   }
   else {
@@ -1046,6 +1058,23 @@ function enrichAndReportDev(
   reportViolation(violation, trace, snippet, cwd, violation.errorFn!, violation.warnedMessages, {
     markEntry: context.getModuleInfo(trace[0]!.file)?.isEntry === true,
     viteDev: true,
+  })
+}
+
+/**
+ * Copy the fields of structured errors to `stats.toJson()`, which leaves them out. rspack
+ * does not keep them on `compilation.errors` either, so this is where both have them.
+ */
+function exposeInStats(compilation: NativeCompilation, structured: Map<string, Error>): void {
+  compilation.hooks.statsFactory.tap('impound', (factory) => {
+    factory.hooks.extract.for('error').tap('impound', (object, error) => {
+      // A plugin can also report a string, which has no stack.
+      const found = structured.get((error as Error).stack!)
+      if (found) {
+        const { name, fix, sources, trace, snippet } = found as Error & Record<string, unknown>
+        Object.assign(object, { name, fix, sources, trace, snippet })
+      }
+    })
   })
 }
 
@@ -1486,6 +1515,10 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
   function reportNativeViolations(compiler: unknown): void {
     const { hooks, inputFileSystem } = compiler as NativeCompiler
     hooks.thisCompilation.tap('impound', (compilation) => {
+      const structured = new Map<string, Error>()
+      if (structuredErrors) {
+        exposeInStats(compilation, structured)
+      }
       compilation.hooks.finishModules.tapPromise('impound', async () => {
         const denied = [...deniedImports(compilation, instance)]
         if (denied.length === 0) {
@@ -1519,8 +1552,17 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
           const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
           const trace = buildTrace(graph, importer, maxTraceDepth)
           for (const violation of [...pendingViolations.values()].flat()) {
-            const errorFn = violation.useConsoleError ? console.error : (message: string) => void compilation.errors.push(new Error(message))
-            reportViolation(violation, trace, snippet, cwd, errorFn, violation.warnedMessages)
+            const errorFn: ErrorFn = violation.useConsoleError
+              ? console.error
+              : (error, details) => {
+                  if (typeof error !== 'string') {
+                    // Printed after the message when `stats.errorDetails` is on.
+                    Object.assign(error, { details })
+                    structured.set(error.stack!, error)
+                  }
+                  compilation.errors.push(toError(error))
+                }
+            reportViolation({ ...violation, generatedSnippet: !loc?.original }, trace, snippet, cwd, errorFn, violation.warnedMessages)
           }
         }
         pendingViolations.clear()

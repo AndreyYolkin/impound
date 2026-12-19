@@ -9,7 +9,8 @@ import webpack from 'webpack'
 import { ImpoundPlugin } from '../src'
 
 interface StatsLike {
-  toJson: (options: object) => { errors?: { message: string }[] }
+  toJson: (options: object) => { errors?: ({ message: string } & Record<string, unknown>)[] }
+  toString: (options: object) => string
 }
 interface WatchingLike {
   close: (callback: () => void) => void
@@ -72,12 +73,14 @@ async function build(
     ...rest,
   })
 
+  let last: StatsLike
   let settle: (errors: string[]) => void
   const next = () => new Promise<string[]>((resolve) => {
     settle = resolve
   })
   const first = next()
   const watching = compiler.watch({ aggregateTimeout: 10, poll: 50 }, (error, stats) => {
+    last = stats
     settle(error ? [String(error)] : stats.toJson({ all: false, errors: true }).errors!.map(error => error.message))
   })
   cleanups.push(() => new Promise(resolve => watching.close(resolve)))
@@ -85,6 +88,7 @@ async function build(
   return {
     errors: await first,
     violations,
+    stats: () => last,
     chain: (info = violations[0]) => info?.trace?.map((step) => {
       const file = relative(root, step.file)
       return step.line == null ? file : `${file}:${step.line}:${step.column}`
@@ -218,6 +222,58 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     expect(await edit('a.js', `${files['a.js']}console.log(a)\n`)).toEqual([])
     expect(log.mock.calls.filter(([message]) => String(message).includes('Denied'))).toHaveLength(1)
     log.mockRestore()
+  })
+
+  describe('structured errors', () => {
+    const options = {
+      trace: 'lazy',
+      structuredErrors: true,
+      patterns: [[/secret/, 'Denied', ['Use something else']]],
+    } as Partial<ImpoundOptions>
+
+    it('have their fields in the stats, on every build', async () => {
+      const { stats, edit, violations } = await build(name, files, options)
+      const check = (line: number) => {
+        const [error, ...others] = stats().toJson({ all: false, errors: true }).errors!
+        expect(others).toEqual([])
+        expect(error).toMatchObject({
+          name: 'ImpoundError',
+          // rspack adds a mark before every message and a line break after it
+          message: expect.stringMatching(/Denied \[importing `.*secret\.js` from `b\.js`\]\s*$/),
+          fix: 'Use something else',
+          sources: [`b.js:${line}:21`, 'a.js:2:20', 'entry.js:1:20'],
+          trace: violations[0]!.trace,
+          snippet: { line },
+        })
+      }
+      check(1)
+      await edit('b.js', `\n${files['b.js']}`)
+      check(2)
+    })
+
+    it('keep the trace for the terminal in their details', async () => {
+      const { stats } = await build(name, files, options)
+      const output = stats().toString({ preset: 'errors-only', errorDetails: true, colors: false })
+      for (const part of ['Trace:', 'Code:', 'Suggestions:']) {
+        expect(output.split(part)).toHaveLength(2)
+      }
+    })
+
+    it('leave other errors alone', async () => {
+      const { stats } = await build(name, { ...files, 'entry.js': `${files['entry.js']}import "./missing"\n` }, options)
+      const errors = stats().toJson({ all: false, errors: true }).errors!
+      expect(errors).toHaveLength(2)
+      expect(errors.filter(error => error.sources)).toHaveLength(1)
+    })
+
+    it('give no line for an import a loader adds', async () => {
+      const { stats } = await build(name, {
+        'entry.js': 'console.log(1)\n',
+        'secret.js': '',
+        'inject.cjs': 'module.exports = code => "import \\"./secret.js\\";" + code',
+      }, options, root => ({ module: { rules: [{ test: /entry\.js$/, use: [join(root, 'inject.cjs')] }] } }))
+      expect(stats().toJson({ all: false, errors: true }).errors![0]!.sources).toEqual(['entry.js'])
+    })
   })
 
   it('does not report without a denied import', async () => {

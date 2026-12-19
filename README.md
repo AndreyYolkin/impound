@@ -163,9 +163,15 @@ On a Vite dev server the error is marked as already formatted, so Vite does not 
 it at the import in its generated code. `error: false` still logs the full message, and
 without the option the bundler gets the full message as before.
 
-The option applies on Vite, rollup and rolldown, which receive the error as impound raises
-it. webpack, rspack, esbuild and the others get an error rebuilt from its message alone, so
-there it is ignored and the message keeps the trace.
+The option applies on Vite, rollup, rolldown, webpack and rspack, when tracing is enabled.
+esbuild and the others get an error rebuilt from its message alone, so there it is ignored
+and the message keeps the trace.
+
+Vite and rolldown builds wrap the errors of a build in one, which has them in `errors`.
+
+On webpack and rspack, read the fields from `stats.toJson()`; rspack does not keep them on
+`stats.compilation.errors`. The trace, code and suggestions are also in `details`, which both
+print in the terminal when `stats.errorDetails` is on.
 
 ### Named imports from a denied module
 
