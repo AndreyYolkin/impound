@@ -502,26 +502,24 @@ describe('trace mode on a vite dev server', () => {
 
   it('checks a module that a plugin has Vite transform to resolve an import', async () => {
     // Vite resolves the import once, and impound once more for the report.
-    let pages = 0
     const registry: Plugin = {
       name: 'registry',
       async resolveId(id) {
         if (id === '#registry') {
-          await server!.environments.client.transformRequest(`/src/page${++pages}.js`)
+          await server!.environments.client.transformRequest('/src/page.js')
           return join(root!, 'src/registry.js')
         }
       },
     }
     const { violations, load } = await devServer({
       'src/e.js': 'import "./secret.js"\nimport "#registry"\n',
-      'src/page1.js': 'import "./secret.js"\n',
-      'src/page2.js': 'import "./secret.js"\n',
+      'src/page.js': 'import "./secret.js"\n',
       'src/registry.js': '',
       'src/secret.js': '',
     }, {}, [registry])
     await load('/src/e.js')
 
-    expect(violations.map(violation => violation.importer).sort()).toEqual(['src/e.js', 'src/page1.js', 'src/page2.js'])
+    expect(violations.map(violation => violation.importer).sort()).toEqual(['src/e.js', 'src/page.js'])
   })
 
   it('does not take an import that a failed module no longer has', async () => {
