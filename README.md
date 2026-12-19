@@ -10,4 +10,10 @@
 
 All of them should print `entry.js -> a.js -> b.js`. The script exits with code 1 if one does not.
 
-To run it against a local build, set `IMPOUND_ENTRY` to the absolute path of its `dist/index.mjs`.
+To check the fix, build its branch and run the script against it:
+
+```sh
+git clone -b AndreyYolkin/impound-native-eager-traces https://github.com/AndreyYolkin/impound.git fix
+(cd fix && pnpm install && pnpm build)
+IMPOUND_ENTRY="$PWD/fix/dist/index.mjs" npm run dev
+```
