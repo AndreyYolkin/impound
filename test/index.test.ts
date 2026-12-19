@@ -1215,6 +1215,15 @@ describe('virtual modules', () => {
     }
   })
 
+  it('reaches the rspack compiler of rsbuild through its config', () => {
+    const raw = ImpoundPlugin.raw({ trace: true, patterns: [['secret.js']] }, { framework: 'rsbuild', versions: {} } as any)
+    const plugin = (Array.isArray(raw) ? raw : [raw]).find(p => p.name === 'impound') as any
+    const pushed: any[] = []
+    plugin.rsbuild.setup({ modifyRspackConfig: (fn: (config: any) => void) => fn({ plugins: pushed }) })
+    expect(pushed).toHaveLength(1)
+    expect(typeof pushed[0].apply).toBe('function')
+  })
+
   it('does not remove null bytes inside an importer id', async () => {
     const raw = ImpoundPlugin.raw({ patterns: [['secret.js']] }, { framework: 'rollup', versions: {} })
     const plugin = (Array.isArray(raw) ? raw : [raw]).find(p => p.name === 'impound') as any
@@ -1270,6 +1279,26 @@ describe('reporting when the build is already failing', () => {
     const error = vi.fn()
     await (plugin as any).resolveId.call(ctx(error), 'secret', 'middle.js')
     await (plugin as any).buildEnd.call(ctx(error))
+    expect(error).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports without a position when another plugin cannot resolve', async () => {
+    const plugin = lazy()
+    const error = vi.fn()
+    const context = { ...ctx(error), resolve: async () => null }
+    await (plugin as any).resolveId.call(context, 'secret', 'middle.js')
+    // The second violation reuses the resolution
+    await (plugin as any).resolveId.call(context, 'secret', 'middle.js')
+    await (plugin as any).buildEnd.call(context)
+    expect(error).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports without a position when another plugin refuses to resolve', async () => {
+    const plugin = lazy()
+    const error = vi.fn()
+    const context = { ...ctx(error), resolve: () => Promise.reject(new Error('another plugin')) }
+    await (plugin as any).resolveId.call(context, 'secret', 'middle.js')
+    await (plugin as any).buildEnd.call(context)
     expect(error).toHaveBeenCalledTimes(1)
   })
 })

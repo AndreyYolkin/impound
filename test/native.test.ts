@@ -307,13 +307,16 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     expect(chain()?.[0]).toBe('entry.js:1:8')
   })
 
-  it('reports a violation in a child compilation', async () => {
-    const { errors } = await build(name, {
+  it.each([
+    true,
+    false,
+  ])('reports a violation in a child compilation with trace: %s', async (trace) => {
+    const { errors, edit } = await build(name, {
       'entry.js': 'console.log(1)\n',
       'tpl.js': 'import "./mid.js"\n',
       'mid.js': 'import "./secret.js"\n',
       'secret.js': '',
-    }, { error: true }, root => ({
+    }, { error: true, trace }, root => ({
       plugins: [{
         apply(compiler: any) {
           compiler.hooks.make.tapAsync('child', (compilation: any, callback: (error?: Error) => void) => {
@@ -336,6 +339,8 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
 
     expect(errors).toHaveLength(1)
     expect(errors[0]).toContain('Denied [importing `secret.js` from `mid.js`]')
+    // The child runs again on a rebuild, and its mock file is reused
+    expect(await edit('tpl.js', 'import "./mid.js"\n// edit\n')).toHaveLength(1)
   })
 
   it('reports an import from a module the bundler names differently', async () => {

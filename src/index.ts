@@ -4,6 +4,7 @@ import type { UnpluginBuildContext, UnpluginContext, UnpluginOptions } from 'unp
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Buffer } from 'node:buffer'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile as readDiskFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -57,6 +58,7 @@ const nativeStubs = new Set<string>()
 function nativeStub(name?: string): string {
   if (!nativeStubDir) {
     nativeStubDir = mkdtempSync(join(tmpdir(), 'impound-'))
+    /* v8 ignore next -- runs when the process exits */
     process.once('exit', () => rmSync(nativeStubDir!, { recursive: true, force: true }))
   }
   const file = join(nativeStubDir, `impound-proxy${name ? `-${name}` : ''}.cjs`)
@@ -782,6 +784,7 @@ function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: n
       if (importer && dependency?.request && originModule !== proxy && !seen.has(importer)) {
         seen.add(importer)
         const named = originModule!.nameForCondition?.()
+        /* v8 ignore next -- a module which can import has a name for condition */
         yield { importer, named: named ? stripQuery(named) : undefined, module: originModule!, rawId, specifier: dependency.request }
       }
     }
@@ -795,23 +798,39 @@ function sharesName(specifier: string, id: string): boolean {
 }
 
 /** The specifier in `file` that resolves to `target`, which an alias or a left out extension can hide. */
-async function findSpecifier(ctx: LazyGraphContext, imports: Map<string, ImportLocation>, file: string, target: string | undefined): Promise<string | undefined> {
+async function findSpecifier(ctx: LazyGraphContext, imports: Map<string, ImportLocation>, file: string, target: string | undefined, caches: LazyCaches): Promise<string | undefined> {
+  const key = `${file}\0${target}`
+  if (caches.located.has(key)) {
+    return caches.located.get(key)
+  }
   // Resolving runs the other plugins, so start with the likeliest.
   const specifiers = target ? [...imports.keys()].sort((a, b) => Number(sharesName(b, target)) - Number(sharesName(a, target))) : []
   for (const specifier of specifiers) {
-    if ((await resolveId(ctx, specifier, file)) === target) {
+    if ((await resolveId(ctx, specifier, file, caches.resolved)) === target) {
+      caches.located.set(key, specifier)
       return specifier
     }
   }
 }
 
-async function resolveId(ctx: LazyGraphContext, specifier: string, importer: string): Promise<string | undefined> {
-  try {
-    return (await ctx.resolve(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }))?.id
+/** Resolutions by importer and specifier, for one `buildEnd`: a chain repeats across violations. */
+type ResolvedImports = Map<string, string | undefined>
+
+async function resolveId(ctx: LazyGraphContext, specifier: string, importer: string, resolved: ResolvedImports): Promise<string | undefined> {
+  const key = `${importer}\0${specifier}`
+  if (!resolved.has(key)) {
+    // Another plugin can refuse the import, which leaves it unlocated.
+    resolved.set(key, await ctx.resolve(specifier, importer, { skipSelf: true, custom: { impound: { locate: true } } }).then(result => result?.id, () => undefined))
   }
-  catch {
-    // Another plugin refuses the import
-  }
+  return resolved.get(key)
+}
+
+/** What one `buildEnd` shares between violations: their chains and files overlap. */
+interface LazyCaches {
+  imports: Map<string, Map<string, ImportLocation>>
+  resolved: ResolvedImports
+  located: Map<string, string>
+  files: Map<string, Promise<string | undefined>>
 }
 
 /** Enrich a held violation once the bundler's graph is complete. Nothing was collected earlier. */
@@ -821,16 +840,25 @@ async function enrichAndReportLazy(
   maxTraceDepth: number,
   cwd: string | undefined,
   errorFn: (msg: string) => void,
-  cache: Map<string, Map<string, ImportLocation>>,
+  caches: LazyCaches,
 ): Promise<void> {
   await whenLexerReady()
 
   const { importer, rawId } = violation
   const codeOf = (id: string) => ctx.getModuleInfo(id)?.code
-  const importsOf = (id: string) => lexImports(cache, id, codeOf(id) || '')
+  const importsOf = (id: string) => lexImports(caches.imports, id, codeOf(id) || '')
+  const readFile = (file: string) => {
+    let read = caches.files.get(file)
+    if (!read) {
+      // this.fs only exists in rollup 4.43 and later
+      read = (ctx.fs?.readFile(file, { encoding: 'utf8' }) ?? readDiskFile(file, 'utf8')).catch(() => undefined)
+      caches.files.set(file, read)
+    }
+    return read
+  }
   const locate = async (id: string, specifier: string) => {
-    const original = await ctx.fs?.readFile(stripQuery(id), { encoding: 'utf8' }).catch(() => undefined)
-    return locateImport(cache, stripQuery(id), id, specifier, original, () => codeOf(id))
+    const original = await readFile(stripQuery(id))
+    return locateImport(caches.imports, stripQuery(id), id, specifier, original, () => codeOf(id))
   }
 
   const trace: ImpoundTraceStep[] = []
@@ -843,7 +871,7 @@ async function enrichAndReportLazy(
       continue
     }
     const step: ImpoundTraceStep = { file: previous && stripQuery(previous) === stripQuery(file) ? stripQuery(file) : file }
-    const specifier = next && await findSpecifier(ctx, importsOf(file), file, next)
+    const specifier = next && await findSpecifier(ctx, importsOf(file), file, next, caches)
     if (specifier) {
       const loc = await locate(file, specifier)
       Object.assign(step, { import: specifier }, loc?.original && { line: loc.line, column: loc.column })
@@ -855,8 +883,8 @@ async function enrichAndReportLazy(
   let specifier: string | undefined = rawId
   if (!imports.has(rawId)) {
     // Vite resolves an alias before impound sees the import.
-    const target = await resolveId(ctx, rawId, importer)
-    specifier = await findSpecifier(ctx, imports, importer, target)
+    const target = await resolveId(ctx, rawId, importer, caches.resolved)
+    specifier = await findSpecifier(ctx, imports, importer, target, caches)
   }
   let snippet: ImpoundSnippet | undefined
   const loc = specifier ? await locate(importer, specifier) : undefined
@@ -1336,7 +1364,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
           // proxy would not resolve there: a real mock file stands in.
           const context = (this as UnpluginBuildContext | undefined)?.getNativeBuildContext?.()
           const child = context?.framework === 'rspack'
-            && (context.compilation.compiler as { isChild?: () => boolean }).isChild?.()
+            && (context.compilation.compiler as { isChild: () => boolean }).isChild()
           const proxyId = child
             ? nativeStub(nativeTrace ? `${instance}-${Buffer.from(rawId).toString('base64url')}` : undefined)
             : nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
@@ -1514,7 +1542,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     const ctx = this as UnpluginBuildContext & Partial<LazyGraphContext> & { error?: (msg: string) => never }
     const graph = typeof ctx.getModuleInfo === 'function' ? ctx as LazyGraphContext : undefined
     // Violations cluster in the same files, so their chains overlap.
-    const cache = new Map<string, Map<string, ImportLocation>>()
+    const caches: LazyCaches = { imports: new Map(), resolved: new Map(), located: new Map(), files: new Map() }
 
     for (const violation of held) {
       const errorFn = violation.useConsoleError
@@ -1524,7 +1552,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
           : (msg: string) => { throw new Error(msg) }
 
       if (graph) {
-        await enrichAndReportLazy(graph, violation, maxTraceDepth, cwd, errorFn, cache)
+        await enrichAndReportLazy(graph, violation, maxTraceDepth, cwd, errorFn, caches)
       }
       else {
         // esbuild exposes no module graph, so there is no chain or snippet to add.
