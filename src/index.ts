@@ -119,11 +119,13 @@ export interface ImpoundSharedOptions {
    * It walks Vite's module graph for the chain. `'lazy'` collects nothing and reads the
    * bundler's own graph at `buildEnd` instead.
    *
-   * Use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
-   * `buildEnd` when it shuts down, so violations would go unreported for the session.
+   * On webpack and rspack both modes read the compilation's graph once its modules are
+   * built, on every build and rebuild, and report every violation.
    *
-   * With `error: true`, lazy reports the first violation and fails the build there, so
-   * later ones stay unreported until it is fixed.
+   * Elsewhere, use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
+   * `buildEnd` when it shuts down, so violations would go unreported for the session. With
+   * `error: true`, lazy reports the first violation and fails the build there, so later ones
+   * stay unreported until it is fixed.
    *
    * Lazy needs a module graph, which every bundler but esbuild exposes; there it
    * reports the plain message.
@@ -511,6 +513,7 @@ interface LazyGraphContext {
 }
 
 interface NativeModule {
+  identifier: () => string
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
@@ -607,16 +610,20 @@ function nativeFile(module: NativeModule | null | undefined): string | undefined
   return virtual ? stripQuery(decodeURIComponent(virtual)) : resource
 }
 
+/** What precedes the specifier of an import. A dynamic one can have a comment there. */
+const IMPORT_START_RE = /\b(?:from|import)\s*(?:\(\s*)?(?:\/\*[^*]*\*\/\s*)?$/
+
 /** Find an import in a file as it was written, which may not be plain JavaScript. */
-function locateInSource(code: string, file: string, specifier: string): { line: number, column: number } | undefined {
-  const loc = lexImports(new Map(), file, code).get(specifier)
+function locateInSource(code: string, imports: Map<string, ImportLocation>, specifier: string): { line: number, column: number } | undefined {
+  const loc = imports.get(specifier)
   if (loc) {
     return loc
   }
   const statement = new RegExp(`\\b(?:from|import)\\s*\\(?\\s*(["'])${specifier.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&')}\\1`)
-  // Blank out comments, and skip strings so that a `/*` in a glob does not start one.
+  // Blank out comments, and strings other than the one an import ends with.
   const lines = code
-    .replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, (match, quote) => quote ? match : match.replace(/./g, ' '))
+    .replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\[\s\S]|[^\\`])*`|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, (match, quote, offset) =>
+      quote && IMPORT_START_RE.test(code.slice(Math.max(0, offset - 100), offset)) ? match : match.replace(/./g, ' '))
     .split('\n')
   for (const [index, line] of lines.entries()) {
     const match = statement.exec(line)
@@ -626,61 +633,86 @@ function locateInSource(code: string, file: string, specifier: string): { line: 
   }
 }
 
-/** webpack's and rspack's module graph, by file. */
-function nativeGraph({ moduleGraph, modules }: NativeCompilation, readFile: (file: string) => string | undefined) {
-  const modulesOf = new Map<string, NativeModule[]>()
-  for (const module of modules) {
-    const file = nativeFile(module)
-    if (file) {
-      const existing = modulesOf.get(file)
-      existing ? existing.push(module) : modulesOf.set(file, [module])
-    }
+/**
+ * webpack's and rspack's module graph, by module id. The parts of an SFC are modules of one
+ * file that import each other, so a module's importers are those of the part that others
+ * import. Two modules of a file that do not, such as with another query, stay apart.
+ */
+function nativeGraph({ moduleGraph }: NativeCompilation, readFile: (file: string) => string | undefined) {
+  const modulesById = new Map<string, NativeModule>()
+  const connections = new Map<string, NativeConnection[]>()
+  const imports = new Map<string, Map<string, ImportLocation>>()
+
+  const idOf = (module: NativeModule) => {
+    const id = module.identifier()
+    modulesById.set(id, module)
+    return id
   }
 
-  function* incoming(file: string): Generator<NativeConnection> {
-    /* v8 ignore next -- the walk only reaches files of this compilation */
-    for (const module of modulesOf.get(file) || []) {
-      yield* moduleGraph.getIncomingConnections(module)
+  /** The connections to a module from other files. */
+  function incoming(id: string): NativeConnection[] {
+    let found = connections.get(id)
+    if (!found) {
+      found = []
+      const module = modulesById.get(id)!
+      const file = nativeFile(module)
+      const parts = new Map([[id, module]])
+      for (const part of parts.values()) {
+        for (const connection of moduleGraph.getIncomingConnections(part)) {
+          const { originModule } = connection
+          // Nor is the module behind `import(`./pages/${name}`)` a file.
+          if (originModule && [file, undefined].includes(nativeFile(originModule))) {
+            parts.set(idOf(originModule), originModule)
+          }
+          else {
+            found.push(connection)
+          }
+        }
+      }
+      connections.set(id, found)
     }
+    return found
   }
 
-  /** Where `file` has an import, and the code to show for it. */
-  function locate(file: string, module: NativeModule, specifier: string): { code: string, line: number, column: number, original: boolean } | undefined {
+  /** Where a module has an import, and the code to show for it. */
+  function locate(module: NativeModule, specifier: string): { code: string, line: number, column: number, original: boolean } | undefined {
+    const file = nativeFile(module)!
     const original = readFile(file)
-    const loc = original && locateInSource(original, file, specifier)
+    const loc = original && locateInSource(original, lexImports(imports, `original:${file}`, original), specifier)
     if (loc) {
       return { code: original, line: loc.line, column: loc.column, original: true }
     }
     // A virtual module, or an import the file does not have because a loader added it
     const code = module.originalSource?.()?.source()?.toString()
-    const added = code && locateInSource(code, file, specifier)
+    const added = code && locateInSource(code, lexImports(imports, module.identifier(), code), specifier)
     if (added) {
       return { code, line: added.line, column: added.column, original: original === undefined }
     }
   }
 
   const graph: TraceGraph = {
-    * parents(file) {
-      for (const { originModule } of incoming(file)) {
-        const parent = nativeFile(originModule)
-        if (parent && parent !== file) {
-          yield parent
-        }
+    * parents(id) {
+      for (const { originModule } of incoming(id)) {
+        yield idOf(originModule!)
       }
     },
     // A connection with no origin is an entry dependency.
-    isEntry: file => [...incoming(file)].some(({ originModule }) => !originModule),
-    importOf(file, next) {
+    isEntry: id => incoming(id).some(({ originModule }) => !originModule),
+    importOf(id, next) {
       for (const { originModule, dependency } of incoming(next)) {
         /* v8 ignore next -- an import always has a request, other dependency types may not */
-        if (dependency?.request && nativeFile(originModule) === file) {
-          const loc = locate(file, originModule!, dependency.request)
+        if (dependency?.request && originModule?.identifier() === id) {
+          const loc = locate(originModule, dependency.request)
           return { specifier: dependency.request, ...loc?.original && { line: loc.line, column: loc.column } }
         }
       }
     },
   }
-  return { graph, locate }
+
+  const trace = (module: NativeModule, maxDepth: number): ImpoundTraceStep[] =>
+    buildTrace(graph, idOf(module), maxDepth).map(step => ({ ...step, file: nativeFile(modulesById.get(step.file))! }))
+
+  return { trace, locate }
 }
 
 /**
@@ -931,18 +963,23 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
 
   const cwd = globalOptions.cwd
 
-  function hold(importer: string, violation: PendingViolation): void {
-    if (violation.warnedMessages) {
-      const key = `${importer}\0${violation.message}`
+  /** webpack and rspack violations are held by import, and stay for the next rebuild. */
+  const nativeKey = (importer: string, rawId: string) => `${stripQuery(importer)}\0${rawId}`
+
+  function hold(violation: PendingViolation): void {
+    const { importer, rawId, message, warnedMessages } = violation
+    if (warnedMessages && !nativeTrace) {
+      const key = `${importer}\0${message}`
       if (heldMessages.has(key)) {
         return
       }
       heldMessages.add(key)
     }
-    let pending = pendingViolations.get(importer)
+    const key = nativeTrace ? nativeKey(importer, rawId) : importer
+    let pending = pendingViolations.get(key)
     if (!pending) {
       pending = []
-      pendingViolations.set(importer, pending)
+      pendingViolations.set(key, pending)
     }
     pending.push(violation)
   }
@@ -1034,6 +1071,9 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
       }
 
       const rawId = id
+      if (nativeTrace) {
+        pendingViolations.delete(nativeKey(importer, rawId))
+      }
       // Lazily computed once per call and shared across matchers
       let resolvedId: string | undefined
       let relativeId: string | undefined
@@ -1092,6 +1132,10 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         let formattedImporter: string | undefined
 
         for (const [pattern, warning, suggestions] of options.patterns) {
+          if (pattern instanceof RegExp) {
+            // A global or sticky pattern goes on from its last match.
+            pattern.lastIndex = 0
+          }
           const usesImport = pattern instanceof RegExp
             ? pattern.test(id)
             : typeof pattern === 'string'
@@ -1128,7 +1172,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
               else {
                 // Held until the importer is transformed (eager) or the graph is
                 // complete (lazy).
-                hold(importer, violation)
+                hold(violation)
               }
             }
             else {
@@ -1357,7 +1401,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         await whenLexerReady()
 
         const files = new Map<string, string | undefined>()
-        const { graph, locate } = nativeGraph(compilation, (file) => {
+        const { trace, locate } = nativeGraph(compilation, (file) => {
           if (!files.has(file)) {
             let code: string | undefined
             try {
@@ -1373,20 +1417,19 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         const check = plugins[0]!.resolveId as (rawId: string, importer: string) => void
 
         for (const { importer, module, rawId, specifier } of denied) {
-          // Matching the import again holds its violations.
-          pendingViolations.clear()
-          heldMessages.clear()
-          check(rawId, importer)
+          const key = nativeKey(importer, rawId)
+          if (!pendingViolations.has(key)) {
+            // The bundler did not ask about this one, so match it now.
+            check(rawId, importer)
+          }
 
-          const loc = locate(importer, module, specifier)
+          const loc = locate(module, specifier)
           const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
-          const trace = buildTrace(graph, importer, maxTraceDepth)
-          for (const violation of [...pendingViolations.values()].flat()) {
+          for (const violation of pendingViolations.get(key) ?? []) {
             const errorFn = violation.useConsoleError ? console.error : (message: string) => void compilation.errors.push(new Error(message))
-            reportViolation(violation, trace, snippet, cwd, errorFn, violation.warnedMessages)
+            reportViolation(violation, trace(module, maxTraceDepth), snippet, cwd, errorFn, violation.warnedMessages)
           }
         }
-        pendingViolations.clear()
       })
     })
   }

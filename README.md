@@ -103,7 +103,7 @@ every rebuild in watch mode. Nothing is collected during transforms. The parts o
 count as one step, and positions come from the file as it is on disk, so neither needs a
 sourcemap. An import that a loader added has no position.
 
-`trace: 'lazy'` does not collect a separate graph during transforms. It holds
+Elsewhere, `trace: 'lazy'` does not collect a separate graph during transforms. It holds
 violations until `buildEnd`, then reads the bundler's graph and parses the reported
 import chains where that graph is available.
 
@@ -115,7 +115,7 @@ import chains where that graph is available.
 | During transform | nothing on webpack and rspack; in Vite dev, retain source for graph modules; elsewhere parse modules; read sourcemaps within `include` | no separate graph collection |
 | Bundlers | all | all except esbuild |
 
-Lazy reports from `buildEnd`. In regular Vite dev mode, that runs when the server shuts
+Outside webpack and rspack, lazy reports from `buildEnd`. In regular Vite dev mode, that runs when the server shuts
 down, so keep `true` for dev:
 
 ```js
@@ -129,8 +129,8 @@ Lazy reads the graph through `getModuleInfo` on rollup, vite and rolldown, and t
 `compilation.moduleGraph` on webpack and rspack. esbuild exposes no module graph to a
 plugin, so there lazy reports the plain message with no chain or snippet.
 
-With `error: true`, a reported lazy violation fails the build; whether later violations
-are also reported depends on the bundler. With either mode, `onViolation` returning
+With `error: true`, a reported lazy violation fails the build. webpack and rspack report
+every violation first; elsewhere, later ones can stay unreported until the first is fixed. With either mode, `onViolation` returning
 `false` suppresses the report but no longer allows the import: by the time the hook
 runs, the import has already been replaced by the proxy.
 
