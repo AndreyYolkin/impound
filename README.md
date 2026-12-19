@@ -79,7 +79,7 @@ Suggestions:
 
 #### Choosing a trace mode
 
-Outside Vite dev, `trace: true` parses transformed modules to record import edges.
+On rollup, rolldown, esbuild and Vite builds, `trace: true` parses transformed modules to record import edges.
 Modules covered by an `include` pattern also retain their transformed source and any
 available sourcemap, so snippets can point at original source when the map provides it.
 
@@ -97,6 +97,11 @@ without one. Vite's experimental
 `bundledDev` mode does not populate the dev module graph, so violations there are
 reported at the bundle's `buildEnd`, before the server closes.
 
+On webpack and rspack both modes read the compilation's module graph, on every build and
+every rebuild in watch mode. Nothing is collected during transforms. The parts of an SFC
+count as one step, and positions come from the file as it is on disk, so neither needs a
+sourcemap. An import that a loader added has no position.
+
 `trace: 'lazy'` does not collect a separate graph during transforms. It holds
 violations until `buildEnd`, then reads the bundler's graph and parses the reported
 import chains where that graph is available.
@@ -105,8 +110,8 @@ import chains where that graph is available.
 |---|---|---|
 | Import chain | yes | yes when the bundler exposes a graph, including dynamic imports |
 | Code snippet | when the import position is available | when the graph and source are available |
-| Snippet shows | original source when available from a sourcemap, otherwise transformed source | original source on webpack and rspack, otherwise the code the bundler holds |
-| During transform | parse modules outside Vite dev; in Vite dev, retain source for graph modules; read sourcemaps within `include` | no separate graph collection |
+| Snippet shows | original source on webpack and rspack, or when available from a sourcemap, otherwise transformed source | original source on webpack and rspack, otherwise the code the bundler holds |
+| During transform | nothing on webpack and rspack; in Vite dev, retain source for graph modules; elsewhere parse modules; read sourcemaps within `include` | no separate graph collection |
 | Bundlers | all | all except esbuild |
 
 Lazy reports from `buildEnd`. In regular Vite dev mode, that runs when the server shuts
@@ -120,10 +125,8 @@ ImpoundPlugin.vite({
 ```
 
 Lazy reads the graph through `getModuleInfo` on rollup, vite and rolldown, and through
-`compilation.moduleGraph` on webpack and rspack, where the snippet comes from
-`originalSource()` and so shows original rather than transformed code. esbuild exposes
-no module graph to a plugin, so there lazy reports the plain message with no chain or
-snippet.
+`compilation.moduleGraph` on webpack and rspack. esbuild exposes no module graph to a
+plugin, so there lazy reports the plain message with no chain or snippet.
 
 With `error: true`, a reported lazy violation fails the build; whether later violations
 are also reported depends on the bundler. With either mode, `onViolation` returning
@@ -133,8 +136,9 @@ runs, the import has already been replaced by the proxy.
 ### Named imports from a denied module
 
 A denied import is replaced by a proxy module that has only a default export.
-`syntheticNamedExports` papers over that on Rollup alone: rolldown, webpack, rspack and
-esbuild ignore it. So on those, a named import from a denied module can fail with an
+`syntheticNamedExports` papers over that on Rollup, and on webpack and rspack the proxy is
+CommonJS when tracing is enabled. rolldown and esbuild have neither, and webpack and rspack
+do not without tracing. So there, a named import from a denied module can fail with an
 error naming `impound:proxy` before impound reports the real violation. It shows up only
 when the build is allowed to continue past a violation, which means `error: false` or
 lazy tracing.

@@ -1,6 +1,7 @@
 import type { Import } from 'es-module-lexer'
 import type { SourceMap } from 'rollup'
 import type { UnpluginBuildContext, UnpluginContext, UnpluginOptions } from 'unplugin'
+import { Buffer } from 'node:buffer'
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping'
 import { init, parse } from 'es-module-lexer'
 import { isAbsolute, join, relative } from 'pathe'
@@ -8,7 +9,11 @@ import { createUnplugin } from 'unplugin'
 import { createFilter } from 'unplugin-utils'
 
 const PROXY_ID = '\0impound:proxy'
-const PROXY_ID_RE = /^\0impound:proxy$/
+const PROXY_ID_RE = /^\0impound:proxy(?:\?|$)/
+// `\0impound:proxy?<instance>-<denied id>` as unplugin names it on webpack and rspack
+const NATIVE_PROXY_RE = /%00impound%3Aproxy%3F(\d+)-([\w-]+)$/
+// The directories unplugin keeps virtual modules in on webpack and on rspack
+const NATIVE_VIRTUAL_RE = /[\\/](?:_virtual_|node_modules[\\/]\.virtual[\\/](?:\d+[\\/])?)([^\\/]+)$/
 
 // based on https://github.com/unjs/mocked-exports
 const PROXY_FACTORY_CODE = `
@@ -532,20 +537,28 @@ interface NativeModule {
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
-interface NativeGraph {
-  compilation?: {
-    errors?: Error[]
-    modules?: Iterable<NativeModule>
-    moduleGraph?: {
-      getIncomingConnections: (module: NativeModule) => Iterable<{ originModule?: NativeModule | null }>
-    }
-  }
+interface NativeConnection {
+  originModule?: NativeModule | null
+  dependency?: { request?: string } | null
+}
+interface NativeCompilation {
+  errors: Error[]
+  modules: Iterable<NativeModule>
+  moduleGraph: { getIncomingConnections: (module: NativeModule) => Iterable<NativeConnection> }
+  hooks: { finishModules: { tapPromise: (name: string, fn: () => Promise<void>) => void } }
+}
+interface NativeCompiler {
+  hooks: { thisCompilation: { tap: (name: string, fn: (compilation: NativeCompilation) => void) => void } }
+  inputFileSystem?: { readFileSync?: (path: string) => string | { toString: () => string } } | null
 }
 
-/** A bundler graph reached through `getNativeBuildContext`, plus its error channel. */
-interface NativeLazyTarget {
-  graph: LazyGraphContext
-  addError?: (message: string) => void
+/** An import webpack or rspack resolved to the proxy. */
+interface DeniedImport {
+  importer: string
+  module: NativeModule
+  /** The id impound denied, which an alias can make differ from the specifier. */
+  rawId: string
+  specifier: string
 }
 
 let lexerReady = false
@@ -608,61 +621,110 @@ function lazyGraph(
 }
 
 /**
- * Adapt webpack's and rspack's `moduleGraph` to the same shape rollup's `getModuleInfo`
- * gives, so the lazy walk works there too. `originalSource()` is the pre-transform
- * source, so these snippets point at original code rather than transformed.
+ * The file a webpack or rspack module comes from, or the id of a virtual one, undoing the
+ * path unplugin stores it at. The parts of an SFC are modules of their own with the same file.
  */
-function nativeGraphContext(native: NativeGraph | undefined, cwd: string | undefined): NativeLazyTarget | undefined {
-  const compilation = native?.compilation
-  const moduleGraph = compilation?.moduleGraph
-  if (!moduleGraph || !compilation?.modules) {
-    return undefined
+function nativeFile(module: NativeModule | null | undefined): string | undefined {
+  const resource = module?.resource && stripQuery(module.resource)
+  const virtual = resource && NATIVE_VIRTUAL_RE.exec(resource)?.[1]
+  return virtual ? stripQuery(decodeURIComponent(virtual)) : resource
+}
+
+/** Find an import in a file as it was written, which may not be plain JavaScript. */
+function locateInSource(code: string, file: string, specifier: string): { line: number, column: number } | undefined {
+  const loc = lexImports(new Map(), file, code).get(specifier)
+  if (loc) {
+    return loc
+  }
+  const statement = new RegExp(`\\b(?:from|import)\\s*\\(?\\s*(["'])${specifier.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&')}\\1`)
+  const lines = code.split('\n')
+  for (const [index, line] of lines.entries()) {
+    const match = /^\s*(?:\/\/|\*|<!--)/.test(line) ? null : statement.exec(line)
+    if (match) {
+      return { line: index + 1, column: match.index + match[0].length - specifier.length - 1 }
+    }
+  }
+}
+
+/** webpack's and rspack's module graph, by file. */
+function nativeGraph({ moduleGraph, modules }: NativeCompilation, readFile: (file: string) => string | undefined) {
+  const modulesOf = new Map<string, NativeModule[]>()
+  for (const module of modules) {
+    const file = nativeFile(module)
+    if (file) {
+      const existing = modulesOf.get(file)
+      existing ? existing.push(module) : modulesOf.set(file, [module])
+    }
   }
 
-  const byId = new Map<string, NativeModule>()
-  for (const module of compilation.modules) {
-    const resource = module.resource
-    if (!resource) {
+  function* incoming(file: string): Generator<NativeConnection> {
+    /* v8 ignore next -- the walk only reaches files of this compilation */
+    for (const module of modulesOf.get(file) || []) {
+      yield* moduleGraph.getIncomingConnections(module)
+    }
+  }
+
+  /** Where `file` has an import, and the code to show for it. */
+  function locate(file: string, module: NativeModule, specifier: string): { code: string, line: number, column: number, original: boolean } | undefined {
+    const original = readFile(file)
+    const loc = original && locateInSource(original, file, specifier)
+    if (loc) {
+      return { code: original, line: loc.line, column: loc.column, original: true }
+    }
+    // A virtual module, or an import the file does not have because a loader added it
+    const code = module.originalSource?.()?.source()?.toString()
+    const added = code && locateInSource(code, file, specifier)
+    if (added) {
+      return { code, line: added.line, column: added.column, original: original === undefined }
+    }
+  }
+
+  const graph: TraceGraph = {
+    * parents(file) {
+      for (const { originModule } of incoming(file)) {
+        const parent = nativeFile(originModule)
+        if (parent && parent !== file) {
+          yield parent
+        }
+      }
+    },
+    // A connection with no origin is an entry dependency.
+    isEntry: file => [...incoming(file)].some(({ originModule }) => !originModule),
+    importOf(file, next) {
+      for (const { originModule, dependency } of incoming(next)) {
+        /* v8 ignore next -- an import always has a request, other dependency types may not */
+        if (dependency?.request && nativeFile(originModule) === file) {
+          const loc = locate(file, originModule!, dependency.request)
+          return { specifier: dependency.request, ...loc?.original && { line: loc.line, column: loc.column } }
+        }
+      }
+    },
+  }
+  return { graph, locate }
+}
+
+/**
+ * The imports of a compilation that resolve to the proxy. Reading them from the graph finds
+ * those the bundler did not ask impound about: webpack answers from its resolver cache when
+ * a second file in a directory repeats an import, and neither bundler resolves the imports
+ * of a module an incremental build leaves alone.
+ */
+function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: number): Generator<DeniedImport> {
+  for (const proxy of modules) {
+    const match = proxy.resource && NATIVE_PROXY_RE.exec(proxy.resource)
+    if (!match || Number(match[1]) !== instance) {
       continue
     }
-    byId.set(resource, module)
-    if (cwd && isAbsolute(resource)) {
-      byId.set(relative(cwd, resource), module)
+    const rawId = Buffer.from(match[2]!, 'base64url').toString()
+    // One import statement is several connections.
+    const seen = new Set<string>()
+    for (const { originModule, dependency } of moduleGraph.getIncomingConnections(proxy)) {
+      const importer = nativeFile(originModule)
+      if (importer && dependency?.request && originModule !== proxy && !seen.has(importer)) {
+        seen.add(importer)
+        yield { importer, module: originModule!, rawId, specifier: dependency.request }
+      }
     }
-  }
-
-  const errors = compilation.errors
-  return {
-    // Report through the compilation's error channel.
-    addError: errors && ((message: string) => { errors.push(new Error(message)) }),
-    graph: {
-      getModuleInfo(id) {
-        const module = byId.get(id) || byId.get(stripQuery(id))
-        if (!module) {
-          return null
-        }
-        const importers: string[] = []
-        let isEntry = false
-        for (const connection of moduleGraph.getIncomingConnections(module)) {
-        // A connection with no origin is an entry dependency.
-          if (!connection.originModule) {
-            isEntry = true
-            continue
-          }
-          if (connection.originModule.resource) {
-            importers.push(connection.originModule.resource)
-          }
-        }
-        let code: string | undefined
-        try {
-          code = module.originalSource?.()?.source()?.toString()
-        }
-        catch {
-        // A module with no readable source still gets a chain, just no frame.
-        }
-        return { code, importers, isEntry }
-      },
-    },
   }
 }
 
@@ -847,16 +909,20 @@ function enrichAndReportDev(
   reportViolation(violation, trace, snippet, cwd, violation.errorFn!, violation.warnedMessages, context.getModuleInfo(trace[0]!.file)?.isEntry === true)
 }
 
+let instances = 0
+
 export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta) => {
   const matchers = 'matchers' in globalOptions ? globalOptions.matchers : [globalOptions]
-  // Native builders only expose resolved import edges in their compilation graph.
-  // Read it at buildEnd even for trace: true, so aliases and extensionless imports
-  // connect to the actual modules instead of their unresolved specifiers.
+  // 'eager' collects the graph during transform, 'lazy' reads the bundler's at buildEnd.
+  // webpack and rspack have their graph ready on every build, in watch mode too, so both
+  // modes read it there.
   const nativeBuilder = meta.framework === 'webpack' || meta.framework === 'rspack'
   const traceMode: 'off' | 'eager' | 'lazy' = globalOptions.trace === 'lazy' || (nativeBuilder && globalOptions.trace === true)
     ? 'lazy'
     : globalOptions.trace === true ? 'eager' : 'off'
   const traceEnabled = traceMode !== 'off'
+  const nativeTrace = traceEnabled && nativeBuilder
+  const instance = instances++
   const maxTraceDepth = globalOptions.maxTraceDepth ?? 20
 
   const moduleImports = new Map<string, Map<string, ImportLocation>>()
@@ -951,21 +1017,21 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     name: 'impound',
     enforce: 'pre' as const,
     // Reports any violation still held once the build's graph is complete.
-    ...(traceEnabled ? { buildEnd: reportHeldViolations } : {}),
+    ...(nativeTrace ? { webpack: reportNativeViolations, rspack: reportNativeViolations } : traceEnabled ? { buildEnd: reportHeldViolations } : {}),
     load: {
       filter: { id: PROXY_ID_RE },
       handler(id: string) {
-        if (id === PROXY_ID) {
-          // Native trace:true reports at buildEnd. Its CommonJS proxy permits named
-          // imports without adding a linker error before the impound report.
-          // Rollup uses syntheticNamedExports for the ESM proxy.
-          const code = nativeBuilder && globalOptions.trace === true ? NATIVE_PROXY_CODE : PROXY_CODE
-          return { code, syntheticNamedExports: 'default' } as unknown as string
+        if (PROXY_ID_RE.test(id)) {
+          // Named imports from the proxy would fail the bundler's export check, and that
+          // error names `impound:proxy` instead of the offending import. Rollup avoids it
+          // with `syntheticNamedExports`, webpack and rspack when the proxy is CommonJS.
+          // rolldown and esbuild have neither.
+          return { code: nativeTrace ? NATIVE_PROXY_CODE : PROXY_CODE, syntheticNamedExports: 'default' } as unknown as string
         }
       },
     },
     resolveId(this: UnpluginBuildContext & UnpluginContext, id: string, importer: string | undefined, resolveOptions?: { isEntry?: boolean }) {
-      if (id === PROXY_ID) {
+      if (PROXY_ID_RE.test(id)) {
         return id
       }
       if (!importer) {
@@ -1090,7 +1156,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         }
 
         if (matched) {
-          return PROXY_ID
+          // The id carries what was denied, for `deniedImports` to read back from the graph.
+          return nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
         }
       }
     },
@@ -1249,13 +1316,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     // `getModuleInfo` and `error` are not part of unplugin's build context, but the
     // underlying context supplies both on rollup, vite and rolldown.
     const ctx = this as UnpluginBuildContext & Partial<LazyGraphContext> & { error?: (msg: string) => never }
-    // webpack and rspack keep the same information on `compilation.moduleGraph`.
-    const native = typeof ctx.getModuleInfo === 'function'
-      ? undefined
-      : nativeGraphContext(ctx.getNativeBuildContext?.() as NativeGraph | undefined, cwd)
-    const graph: LazyGraphContext | undefined = typeof ctx.getModuleInfo === 'function'
-      ? ctx as LazyGraphContext
-      : native?.graph
+    const graph = typeof ctx.getModuleInfo === 'function' ? ctx as LazyGraphContext : undefined
     // Violations cluster in the same files, so their chains overlap.
     const cache = new Map<string, Map<string, ImportLocation>>()
 
@@ -1264,7 +1325,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         ? console.error
         : typeof ctx.error === 'function'
           ? ctx.error.bind(ctx)
-          : native?.addError || ((msg: string) => { throw new Error(msg) })
+          : (msg: string) => { throw new Error(msg) }
 
       if (graph) {
         await enrichAndReportLazy(graph, violation, maxTraceDepth, cwd, errorFn, cache)
@@ -1274,6 +1335,52 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         reportViolation(violation, [{ file: violation.relativeImporter }], undefined, cwd, errorFn, violation.warnedMessages)
       }
     }
+  }
+
+  /** Report from webpack's and rspack's graph, before they concatenate modules in it. */
+  function reportNativeViolations(compiler: unknown): void {
+    const { hooks, inputFileSystem } = compiler as NativeCompiler
+    hooks.thisCompilation.tap('impound', (compilation) => {
+      compilation.hooks.finishModules.tapPromise('impound', async () => {
+        const denied = [...deniedImports(compilation, instance)]
+        if (denied.length === 0) {
+          return
+        }
+        await whenLexerReady()
+
+        const files = new Map<string, string | undefined>()
+        const { graph, locate } = nativeGraph(compilation, (file) => {
+          if (!files.has(file)) {
+            let code: string | undefined
+            try {
+              code = inputFileSystem?.readFileSync?.(file).toString()
+            }
+            catch {
+              // A virtual module
+            }
+            files.set(file, code)
+          }
+          return files.get(file)
+        })
+        const check = plugins[0]!.resolveId as (rawId: string, importer: string) => void
+
+        for (const { importer, module, rawId, specifier } of denied) {
+          // Matching the import again holds its violations.
+          pendingViolations.clear()
+          heldMessages.clear()
+          check(rawId, importer)
+
+          const loc = locate(importer, module, specifier)
+          const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
+          const trace = buildTrace(graph, importer, maxTraceDepth)
+          for (const violation of [...pendingViolations.values()].flat()) {
+            const errorFn = violation.useConsoleError ? console.error : (message: string) => void compilation.errors.push(new Error(message))
+            reportViolation(violation, trace, snippet, cwd, errorFn, violation.warnedMessages)
+          }
+        }
+        pendingViolations.clear()
+      })
+    })
   }
 
   return plugins
