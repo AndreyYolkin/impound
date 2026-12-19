@@ -1419,6 +1419,59 @@ describe('trace mode parity on a real build', () => {
     expect(error).toHaveBeenCalledTimes(1)
     expect(error.mock.calls[0]![0]).toContain('> 1 | import secret from "secret"')
   })
+
+  it('does not take an import in a template for the real one', async () => {
+    const plugins = ImpoundPlugin.rollup({ trace: 'lazy', patterns: [[/secret/, 'Denied']] })
+    const plugin = (Array.isArray(plugins) ? plugins : [plugins]).find(plugin => plugin.name === 'impound')!
+    const error = vi.fn()
+    const context = {
+      error,
+      resolve: async (id: string) => ({ id }),
+      getModuleInfo: (id: string) => ({
+        code: id === 'middle.js' ? 'import secret from "./secret"\n' : 'import middle from "middle.js"',
+        importers: id === 'middle.js' ? ['entry.js'] : [],
+        isEntry: id === 'entry.js',
+      }),
+      fs: {
+        readFile: async (file: string) => file === 'middle.js'
+          // Only the script line is a real import; the template shows the same text.
+          ? '<template>\n  <pre>import "./secret"</pre>\n</template>\n<script>\nimport secret from "./secret"\n</script>'
+          : '',
+      },
+    }
+
+    await (plugin as any).resolveId.call(context, './secret', 'middle.js')
+    await (plugin as any).buildEnd.call(context)
+
+    expect(error).toHaveBeenCalledTimes(1)
+    expect(error.mock.calls[0]![0]).toContain('> 5 | import secret from "./secret"')
+  })
+
+  it('does not look for imports in markup without a script block', async () => {
+    const plugins = ImpoundPlugin.rollup({ trace: 'lazy', patterns: [[/secret/, 'Denied']] })
+    const plugin = (Array.isArray(plugins) ? plugins : [plugins]).find(plugin => plugin.name === 'impound')!
+    const error = vi.fn()
+    const context = {
+      error,
+      resolve: async (id: string) => ({ id }),
+      getModuleInfo: (id: string) => ({
+        code: id === 'middle.js' ? 'import secret from "./secret"\n' : 'import middle from "middle.js"',
+        importers: id === 'middle.js' ? ['entry.js'] : [],
+        isEntry: id === 'entry.js',
+      }),
+      fs: {
+        readFile: async (file: string) => file === 'middle.js'
+          ? '<template>\n  <pre>import "./secret"</pre>\n</template>'
+          : '',
+      },
+    }
+
+    await (plugin as any).resolveId.call(context, './secret', 'middle.js')
+    await (plugin as any).buildEnd.call(context)
+
+    expect(error).toHaveBeenCalledTimes(1)
+    expect(error.mock.calls[0]![0]).toContain('> 1 | import secret from "./secret"')
+  })
 })
 
 describe('trace mode (lazy) graph walking', () => {
