@@ -392,6 +392,71 @@ describe('trace mode on a vite dev server', () => {
     expect(violations[0]?.trace).toEqual([{ file: join(root!, 'src/e.js') }, { file: '\0module/b' }])
   })
 
+  it('gives no position when the code came from another file', async () => {
+    const compile: Plugin = {
+      name: 'compile',
+      enforce: 'pre',
+      transform: (code, id) => id.endsWith('e.js')
+        ? { code, map: { version: 3, sources: ['e.txt'], sourcesContent: ['\n\n\n\nimport "./a.js"\n'], names: [], mappings: 'AAIA,gBAAgB' } }
+        : undefined,
+    }
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "./a.js"\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [compile])
+    await load('/src/e.js', '/src/a.js')
+
+    expect(positions(violations[0])).toEqual(['src/e.js', 'src/a.js'])
+  })
+
+  it('does not take an invalidated module for an importer', async () => {
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "./foo"\n',
+      'src/foo.js': '',
+      'src/foo.ts': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    })
+    await load('/src/e.js')
+    const graph = server!.environments.client.moduleGraph
+    graph.invalidateModule(graph.getModuleById(join(root!, 'src/e.js'))!)
+    await load('/src/foo.ts')
+
+    expect(violations).toHaveLength(1)
+    expect(violations[0]!.trace).toBeUndefined()
+  })
+
+  it('follows an import added to a file that Vite already knows', async () => {
+    let added = false
+    let report: (info: ImpoundViolationInfo) => void
+    const reported = new Promise<ImpoundViolationInfo>((resolve) => {
+      report = resolve
+    })
+    const slow: Plugin = {
+      name: 'slow',
+      enforce: 'pre',
+      async resolveId(id) {
+        if (added && id.includes('slow')) {
+          await reported
+        }
+      },
+    }
+    const { load } = await devServer({
+      'src/e.js': 'import "./slow.js"\n',
+      'src/slow.js': '',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, { onViolation: info => report(info) }, [slow])
+    await load('/src/e.js')
+    writeFileSync(join(root!, 'src/e.js'), '\nimport "./a.js"\nimport "./slow.js"\n')
+    added = true
+    const graph = server!.environments.client.moduleGraph
+    graph.invalidateModule(graph.getModuleById(join(root!, 'src/e.js'))!, new Set(), Date.now(), true)
+    await load('/src/e.js')
+
+    expect(positions(await reported)).toEqual(['src/e.js:2:8', 'src/a.js'])
+  })
+
   it('gives no position when an import could load two modules of a file', async () => {
     const { violations, load } = await devServer({
       'src/e.js': 'import "./foo"\n',
