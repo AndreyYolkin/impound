@@ -783,8 +783,8 @@ function* deniedImports({ moduleGraph, modules }: NativeCompilation, instance: n
       const importer = nativeFile(originModule)
       if (importer && dependency?.request && originModule !== proxy && !seen.has(importer)) {
         seen.add(importer)
-        const named = originModule!.nameForCondition?.()
-        /* v8 ignore next -- a module which can import has a name for condition */
+        // A `matchResource` is what the bundler passes as the importer.
+        const named = originModule!.matchResource
         yield { importer, named: named ? stripQuery(named) : undefined, module: originModule!, rawId, specifier: dependency.request }
       }
     }
@@ -1591,17 +1591,27 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         for (const { importer, named, module, rawId, specifier } of denied) {
           // A `matchResource` is what the bundler passed as the importer, so the violation is
           // held under that name, while the module itself is the real file.
-          const keys = [nativeKey(importer, rawId), named && nativeKey(named, rawId)]
-          const key = keys.find((key): key is string => !!key && pendingViolations.has(key)) ?? nativeKey(importer, rawId)
-          if (!pendingViolations.has(key)) {
-            // The bundler did not ask about this one, so match it now.
-            check(rawId, importer)
+          const name = named ?? importer
+          let key = [importer, named]
+            .filter((name): name is string => !!name)
+            .map(name => nativeKey(name, rawId))
+            .find(key => pendingViolations.has(key))
+          if (!key) {
+            // The bundler did not ask about this one, as after a cache restore, so match it
+            // now, under the name it would have passed.
+            check(rawId, name)
+            key = nativeKey(name, rawId)
           }
 
           const loc = locate(module, specifier)
           const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
           for (const violation of pendingViolations.get(key) ?? []) {
             const errorFn = violation.useConsoleError ? console.error : (message: string) => void compilation.errors.push(new Error(message))
+            // A child compilation can forward its error to the parent, which holds the same
+            // violation in its own graph: report it once. rspack prefixes the forwarded text.
+            if (!violation.useConsoleError && compilation.errors.some(error => error.message.includes(violation.message))) {
+              continue
+            }
             reportViolation(violation, trace(module, maxTraceDepth), snippet, cwd, errorFn, violation.warnedMessages)
           }
         }
