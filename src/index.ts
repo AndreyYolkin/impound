@@ -540,7 +540,6 @@ interface LazyGraphContext {
 interface NativeModule {
   identifier: () => string
   matchResource?: string
-  nameForCondition?: () => string | null | undefined
   resource?: string
   originalSource?: () => { source: () => string | { toString: () => string } } | null
 }
