@@ -79,7 +79,7 @@ async function devServer(files: Record<string, string>, options: Partial<Impound
   return {
     violations,
     /** Resolve an import as another plugin or the dependency scanner would, outside a transform. */
-    resolve: (specifier: string, importer: string) => env.pluginContainer.resolveId(specifier, join(dir, importer)),
+    resolve: (specifier: string, importer: string, options?: { scan?: boolean }) => env.pluginContainer.resolveId(specifier, join(dir, importer), options as any),
     /** Request modules in the order a browser would. */
     load: async (...urls: string[]) => {
       for (const url of urls) {
@@ -309,6 +309,47 @@ describe('trace mode on a vite dev server', () => {
     expect(violations[0]!.snippet).toMatchObject({ line: 1, column: 7 })
     expect(violations[0]!.snippet?.text).toContain('> 1 | import \'./secret.js\'')
     expect(violations[0]!.snippet?.text).not.toContain('banner')
+  })
+
+  it('does not report an import the dependency scanner resolves', async () => {
+    const { violations, resolve, load } = await devServer({
+      'src/e.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    })
+    // Vite scans dependencies before the page asks for them, and resolves again then.
+    await resolve('./secret.js', 'src/e.js', { scan: true })
+    await load('/src/e.js')
+
+    expect(violations).toHaveLength(1)
+  })
+
+  it.each([
+    ['src/b.js'],
+    ['/src/b.js'],
+  ])('finds a map source named from the root as %s', async (source) => {
+    const banner: Plugin = {
+      name: 'banner',
+      enforce: 'pre',
+      transform(code, id) {
+        if (!id.endsWith('/src/b.js')) {
+          return
+        }
+        // Two lines prepended, so line 1 of the original is line 3 of the output.
+        return {
+          code: `// banner\n// banner\n${code}`,
+          map: { version: 3, sources: [source], sourcesContent: [code], names: [], mappings: ';;AAAA,OAAO;AACP' },
+        }
+      },
+    }
+    const { violations, load } = await devServer({
+      'src/e.js': 'import "./b.js"\n',
+      'src/b.js': 'import "./a.js"\n',
+      'src/a.js': 'import "./secret.js"\n',
+      'src/secret.js': '',
+    }, {}, [banner])
+    await load('/src/e.js', '/src/b.js', '/src/a.js')
+
+    expect(violations[0]!.trace!.find(step => step.file.endsWith('/src/b.js'))?.line).toBe(1)
   })
 
   it('uses the map before a later plugin changes the code', async () => {
