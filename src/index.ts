@@ -1117,6 +1117,9 @@ async function enrichAndReportDev(
 // cache in another process. Without a compiler, as on rsbuild, the order of instances is used.
 const instances = new WeakMap<object, number>()
 let unattachedInstances = 0
+// Whether an instance on a compiler reports errors, so a warning of another cannot hide it.
+// Keyed like `instances`.
+const strictByCompiler = new WeakMap<object, boolean>()
 
 export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta) => {
   const matchers = 'matchers' in globalOptions ? globalOptions.matchers : [globalOptions]
@@ -1201,6 +1204,10 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
     // Deduplicate warnings only. Every denied request must still fail when error is enabled.
     warnedMessages: options.error === false && options.warn !== 'always' ? new Set<string>() : undefined,
   }))
+
+  if (compiler && matcherStates.some(matcher => matcher.options.error !== false)) {
+    strictByCompiler.set(compiler, true)
+  }
 
   function includes(matcher: MatcherState, id: string): boolean {
     let included = matcher.filterCache.get(id)
@@ -1405,7 +1412,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
               }
               if (!warnedMessages || !warnedMessages.has(message)) {
                 warnedMessages?.add(message)
-                const logError = options.error === false ? console.error : this.error.bind(this)
+                const logError = options.error === false && !(compiler && strictByCompiler.get(compiler)) ? console.error : this.error.bind(this)
                 logError(message)
               }
             }
@@ -1661,13 +1668,16 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
           const loc = locate(module, specifier)
           const snippet = loc && { text: generateSnippet(loc.code, loc.line, loc.column), line: loc.line, column: loc.column }
           for (const violation of pendingViolations.get(key) ?? []) {
-            const errorFn = violation.useConsoleError ? console.error : (message: string) => void compilation.errors.push(new Error(message))
+            // Another instance on this compiler can report errors, and this one only warns:
+            // its report is still an error, or the build would pass.
+            const strict = strictByCompiler.get(compiler as object)
+            const errorFn = violation.useConsoleError && !strict ? console.error : (message: string) => void compilation.errors.push(new Error(message))
             // A child compilation can forward its error to the parent, which holds the same
             // violation in its own graph: report it once. rspack prefixes the forwarded text.
             if (!violation.useConsoleError && compilation.errors.some(error => error.message.includes(violation.message))) {
               continue
             }
-            reportViolation(violation, trace(module, maxTraceDepth), snippet, cwd, errorFn, violation.warnedMessages)
+            reportViolation(violation, trace(module, maxTraceDepth), snippet, cwd, errorFn, strict ? undefined : violation.warnedMessages)
           }
         }
       })
