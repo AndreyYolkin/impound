@@ -335,6 +335,24 @@ describe('trace mode', () => {
     errorSpy.mockRestore()
   })
 
+  it('finds the import of a step when cwd makes ids relative', async () => {
+    const violations: ImpoundViolationInfo[] = []
+    const plugins = ImpoundPlugin.rollup({ trace: true, cwd: '/root', patterns: [[/secret/, 'Not allowed']], error: false, onViolation: info => void violations.push(info) })
+    const pluginArray = Array.isArray(plugins) ? plugins : [plugins]
+    const impoundPlugin = pluginArray.find(plugin => plugin.name === 'impound')!
+    const tracePlugin = pluginArray.find(plugin => plugin.name === 'impound:trace')!
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await (impoundPlugin as any).resolveId.call({ error: () => {} }, '/root/entry.js', undefined, { isEntry: true })
+    await (impoundPlugin as any).resolveId.call({ error: () => {} }, './middle.js', '/root/entry.js')
+    await (tracePlugin as any).transform.call({}, 'import middle from "./middle.js"', '/root/entry.js')
+    await (tracePlugin as any).transform.call({}, 'import secret from "./secret.js"', '/root/middle.js')
+    await (impoundPlugin as any).resolveId.call({ error: () => {} }, './secret.js', '/root/middle.js')
+
+    expect(violations[0]!.trace).toMatchObject([{ file: '/root/entry.js', import: './middle.js', line: 1 }, { file: '/root/middle.js' }])
+    errorSpy.mockRestore()
+  })
+
   it('ignores importers that have not been transformed when walking the chain', async () => {
     const violations: ImpoundViolationInfo[] = []
     const plugins = ImpoundPlugin.rollup({ trace: true, patterns: [['secret', 'Not allowed']], error: false, onViolation: info => void violations.push(info) })

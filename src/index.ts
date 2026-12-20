@@ -394,9 +394,11 @@ function eagerGraph(
     parents: id => importersOf.get(id) || importersOf.get(normalize(id)) || [],
     isEntry: id => entries.has(id) || entries.has(normalize(id)),
     importOf(file, next) {
+      // Importers are stored relative to cwd when it is set, while the walk uses module ids.
+      const target = normalize(next)
       /* v8 ignore next -- the walk only reaches files that have resolved imports */
       for (const [specifier, resolvedId] of resolvedImports.get(file) || []) {
-        if (resolvedId === next) {
+        if (resolvedId === target) {
           const loc = moduleImports.get(file)?.get(specifier)
           return { specifier, line: loc?.line, column: loc?.column }
         }
