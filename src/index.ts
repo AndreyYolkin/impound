@@ -148,10 +148,10 @@ export interface ImpoundSharedOptions {
    * On webpack and rspack both modes read the compilation's graph once its modules are
    * built, on every build and rebuild, and report every violation.
    *
-   * Elsewhere, use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
-   * `buildEnd` when it shuts down, so violations would go unreported for the session. With
-   * `error: true`, lazy reports the first violation and fails the build there, so later ones
-   * stay unreported until it is fixed.
+   * Elsewhere, use `'lazy'` for builds and keep `true` for a dev server: a dev server only
+   * calls `buildEnd` when it shuts down, and reports nothing then. With `error: true`, lazy
+   * reports the first violation and fails the build there, so later ones stay unreported
+   * until it is fixed.
    *
    * Lazy needs a module graph, which every bundler but esbuild exposes; there it
    * reports the plain message.
