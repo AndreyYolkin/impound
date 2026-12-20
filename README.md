@@ -110,8 +110,8 @@ import chains where that graph is available.
 | During transform | parse modules outside Vite dev; in Vite dev, retain source for graph modules; read sourcemaps within `include` | no separate graph collection |
 | Bundlers | all | all except esbuild |
 
-Lazy reports from `buildEnd`. In regular Vite dev mode, that runs when the server shuts
-down, so keep `true` for dev:
+Lazy reports from `buildEnd`. In regular Vite dev mode `buildEnd` runs only when the
+server shuts down, and nothing is reported there, so keep `true` for dev:
 
 ```js
 ImpoundPlugin.vite({

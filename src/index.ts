@@ -113,8 +113,8 @@ export interface ImpoundSharedOptions {
    * It walks Vite's module graph for the chain. `'lazy'` collects nothing and reads the
    * bundler's own graph at `buildEnd` instead.
    *
-   * Use `'lazy'` for builds and keep `true` for a dev server: a dev server calls
-   * `buildEnd` when it shuts down, so violations would go unreported for the session.
+   * Use `'lazy'` for builds and keep `true` for a dev server: a dev server only calls
+   * `buildEnd` when it shuts down, and reports nothing then.
    *
    * With `error: true`, lazy reports the first violation and fails the build there, so
    * later ones stay unreported until it is fixed.
