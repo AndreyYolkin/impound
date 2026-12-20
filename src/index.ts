@@ -487,8 +487,10 @@ function reportViolation(
   if (options.onViolation?.(violationInfo) === false) {
     return
   }
-  if (!warnedMessages || !warnedMessages.has(message)) {
-    warnedMessages?.add(message)
+  // A stable key: the message holds the snippet, which changes with edits around the import.
+  const key = `${id}\0${stripQuery(relativeImporter)}`
+  if (!warnedMessages || !warnedMessages.has(key)) {
+    warnedMessages?.add(key)
     errorFn(message)
   }
 }
@@ -878,7 +880,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
 
   function hold(importer: string, violation: PendingViolation): void {
     if (violation.warnedMessages) {
-      const key = `${importer}\0${violation.message}`
+      // A stable key: the message holds the snippet, which changes with edits around the import.
+      const key = `${importer}\0${violation.id}`
       if (heldMessages.has(key)) {
         return
       }
@@ -1089,8 +1092,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
               if (options.onViolation?.({ id, importer: relativeImporter, message }) === false) {
                 continue
               }
-              if (!warnedMessages || !warnedMessages.has(message)) {
-                warnedMessages?.add(message)
+              if (!warnedMessages || !warnedMessages.has(`${id}\0${stripQuery(relativeImporter)}`)) {
+                warnedMessages?.add(`${id}\0${stripQuery(relativeImporter)}`)
                 const logError = options.error === false ? console.error : this.error.bind(this)
                 logError(message)
               }
@@ -1258,6 +1261,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
     // Reporting here would replace the root cause in the surfaced output.
     if (buildError || pendingViolations.size === 0) {
       pendingViolations.clear()
+      // Otherwise the next build would take a repeated violation for an already reported one.
+      heldMessages.clear()
       return
     }
 
@@ -1268,6 +1273,7 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
       }
     }
     pendingViolations.clear()
+    heldMessages.clear()
 
     // `getModuleInfo` and `error` are not part of unplugin's build context, but the
     // underlying context supplies both on rollup, vite and rolldown.
