@@ -103,6 +103,10 @@ every rebuild in watch mode. Nothing is collected during transforms. The parts o
 count as one step, and positions come from the file as it is on disk, so neither needs a
 sourcemap. An import that a loader added has no position.
 
+Without tracing, webpack answers a repeated import from its resolver cache, so when two
+files in one directory import the same denied module, only the first is reported. Enable
+`trace` to read them all from the graph.
+
 Elsewhere, `trace: 'lazy'` does not collect a separate graph during transforms. It holds
 violations until `buildEnd`, then reads the bundler's graph and parses the reported
 import chains where that graph is available.

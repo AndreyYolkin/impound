@@ -317,6 +317,27 @@ describe('trace mode', () => {
     errorSpy.mockRestore()
   })
 
+  it('checks the next matcher when onViolation returns false', async () => {
+    const onViolation = vi.fn(() => false)
+    const errors: string[] = []
+    const plugins = ImpoundPlugin.rollup({
+      trace: true,
+      matchers: [
+        { patterns: [['secret', 'First']], error: false, onViolation },
+        { patterns: [['secret', 'Second']] },
+      ],
+    })
+    const array = Array.isArray(plugins) ? plugins : [plugins]
+    const impound = array.find(plugin => plugin.name === 'impound')!
+    const trace = array.find(plugin => plugin.name === 'impound:trace')!
+
+    await (trace as any).transform.call({}, 'import secret from "secret"', 'middle.js')
+    await (impound as any).resolveId.call({ error: (message: string) => errors.push(message) }, 'secret', 'middle.js')
+
+    expect(onViolation).toHaveBeenCalledTimes(1)
+    expect(errors).toEqual([expect.stringContaining('Second')])
+  })
+
   it('tracks entries resolved before the trace plugin sees them', async () => {
     const violations: ImpoundViolationInfo[] = []
     const plugins = ImpoundPlugin.rollup({ trace: true, patterns: [['secret', 'Not allowed']], error: false, onViolation: info => void violations.push(info) })
