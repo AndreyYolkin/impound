@@ -290,10 +290,10 @@ function findImportLocation(
   id: string,
   importer: string,
   cwd?: string,
-): ImportLocation | undefined {
+): { specifier: string, loc: ImportLocation } | undefined {
   const direct = imports.get(rawId)
   if (direct) {
-    return direct
+    return { specifier: rawId, loc: direct }
   }
   const importerBase = stripQuery(importer)
   for (const [specifier, specLoc] of imports) {
@@ -304,7 +304,7 @@ function findImportLocation(
     }
     // The suffix match needs a path boundary, or `./data.js` matches a step for `a.js`.
     if (normalizedResolved === id || resolved === rawId || specifier === id || specifier.endsWith(`/${id}`)) {
-      return specLoc
+      return { specifier, loc: specLoc }
     }
   }
 }
@@ -435,7 +435,7 @@ function formatTrace(trace: ImpoundTraceStep[], cwd?: string, markEntry = true):
 }
 
 /** Render the snippet for an import, reverse-mapped to original source when a sourcemap is held. */
-function snippetFor(source: ModuleSource, loc: ImportLocation): ImpoundSnippet {
+function snippetFor(source: ModuleSource, loc: ImportLocation, specifier: string): ImpoundSnippet {
   let snippetCode = source.code
   let snippetLine = loc.line
   let snippetColumn = loc.column
@@ -445,17 +445,21 @@ function snippetFor(source: ModuleSource, loc: ImportLocation): ImpoundSnippet {
       const tracer = new TraceMap(source.sourceMap as ConstructorParameters<typeof TraceMap>[0])
       const original = originalPositionFor(tracer, { line: loc.line, column: loc.column })
       if (original.line != null) {
-        snippetLine = original.line
         /* v8 ignore start -- originalPositionFor always returns column and source when line is non-null */
-        snippetColumn = original.column ?? 0
-        // Prefer original source content from the source map
+        const column = original.column ?? 0
         const originalSource = original.source != null ? sourceContentFor(tracer, original.source) : null
         /* v8 ignore stop */
-        if (originalSource != null) {
-          snippetCode = originalSource
-        }
-        else if (source.originalCode) {
-          snippetCode = source.originalCode
+        // A map can point at a line which does not have the import, when a plugin changed
+        // the code without a map of its own: the transformed code is shown instead.
+        if (originalSource?.split('\n')[original.line - 1]?.includes(specifier) !== false) {
+          snippetLine = original.line
+          snippetColumn = column
+          if (originalSource != null) {
+            snippetCode = originalSource
+          }
+          else if (source.originalCode) {
+            snippetCode = source.originalCode
+          }
         }
       }
     }
@@ -513,10 +517,10 @@ function enrichAndReport(
   /* v8 ignore start -- always defined: the importer was transformed and matched a matcher, so its source is retained */
   if (importerImports && importerSource) {
   /* v8 ignore stop */
-    const loc = findImportLocation(importerImports, rawId, id, importer, cwd)
-    if (loc) {
-      snippet = snippetFor(importerSource, loc)
-      violation.generatedSnippet = !originalPosition(importerSource.sourceMap, importer, rawId, loc)
+    const found = findImportLocation(importerImports, rawId, id, importer, cwd)
+    if (found) {
+      snippet = snippetFor(importerSource, found.loc, found.specifier)
+      violation.generatedSnippet = !originalPosition(importerSource.sourceMap, importer, found.specifier, found.loc)
     }
   }
 
@@ -1192,7 +1196,7 @@ async function enrichAndReportDev(
   violation.generatedSnippet = !loc || !originalPosition(source.sourceMap, importer, specifier, loc)
 
   // Only the lazy path leaves errorFn unset.
-  reportViolation(violation, trace, loc && snippetFor(source, loc), cwd, violation.errorFn!, violation.warnedMessages, {
+  reportViolation(violation, trace, loc && snippetFor(source, loc, specifier), cwd, violation.errorFn!, violation.warnedMessages, {
     markEntry,
     viteDev: true,
   })

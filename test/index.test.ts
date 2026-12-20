@@ -660,6 +660,33 @@ describe('trace mode', () => {
     expect(errors[0]).toMatch(/> 1 \|/)
   })
 
+  it('keeps the transformed code when the map does not put the import on the line', async () => {
+    const insert = {
+      name: 'insert',
+      transform(code: string, id: string) {
+        if (id === 'middle.js') {
+          // The inserted import is mapped to a line of the original which has no import
+          return {
+            code: `import secret from "secret";\n${code}`,
+            map: { version: 3, sources: ['middle.js'], sourcesContent: ['console.log("original only")'], mappings: 'AAAA', names: [] },
+          }
+        }
+      },
+    }
+    const violations: ImpoundViolationInfo[] = []
+    await buildWithTrace({
+      'entry.js': 'import middle from "middle.js";console.log(middle)',
+      'middle.js': 'export default 1',
+    }, ['secret'], {
+      trace: true,
+      patterns: [['secret']],
+      error: false,
+      onViolation: info => void violations.push(info),
+    }, [insert])
+
+    expect(violations[0]!.snippet!.text).toContain('import secret from "secret"')
+  })
+
   it('falls back gracefully when getCombinedSourcemap throws', async () => {
     const plugins = ImpoundPlugin.rollup({ trace: true, patterns: [['secret', 'Not allowed']] })
     const pluginArray = Array.isArray(plugins) ? plugins : [plugins]
