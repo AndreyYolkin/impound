@@ -467,6 +467,14 @@ describe.each(['webpack', 'rspack'] as const)('tracing on %s', (name) => {
     expect(errors).toHaveLength(1)
   })
 
+  it.each([
+    ['lazy'],
+    [false],
+  ] as const)('keeps an error when another instance only warns, with trace: %s', async (trace) => {
+    const { errors } = await build(name, files, [{ error: false, trace }, { error: true, trace }])
+    expect(errors).toHaveLength(1)
+  })
+
   it('logs a warning once across rebuilds', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { errors, edit } = await build(name, files, { error: false })
