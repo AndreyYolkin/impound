@@ -1329,6 +1329,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         }
       }
 
+      // Every matcher is checked: one can suppress its own report without hiding another's.
+      let matched = false
       for (const matcher of matcherStates) {
         if (!includes(matcher, importer)) {
           continue
@@ -1354,7 +1356,6 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
         }
 
         const { options, warnedMessages } = matcher
-        let matched = false
         let formattedImporter: string | undefined
 
         for (const [pattern, warning, suggestions] of options.patterns) {
@@ -1424,19 +1425,19 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions, meta
             matched = true
           }
         }
+      }
 
-        if (matched) {
-          // The id carries what was denied, for `deniedImports` to read back from the graph.
-          // rspack's child compilers, unlike webpack's, do not inherit virtual modules, so the
-          // proxy would not resolve there: a real mock file stands in.
-          const context = (this as UnpluginBuildContext | undefined)?.getNativeBuildContext?.()
-          const child = context?.framework === 'rspack'
-            && (context.compilation.compiler as { isChild: () => boolean }).isChild()
-          const proxyId = child
-            ? nativeStub(nativeTrace ? `${instance}-${Buffer.from(rawId).toString('base64url')}` : undefined)
-            : nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
-          return reported ? reported.then(() => proxyId) : proxyId
-        }
+      if (matched) {
+        // The id carries what was denied, for `deniedImports` to read back from the graph.
+        // rspack's child compilers, unlike webpack's, do not inherit virtual modules, so the
+        // proxy would not resolve there: a real mock file stands in.
+        const context = (this as UnpluginBuildContext | undefined)?.getNativeBuildContext?.()
+        const child = context?.framework === 'rspack'
+          && (context.compilation.compiler as { isChild?: () => boolean }).isChild?.()
+        const proxyId = child
+          ? nativeStub(nativeTrace ? `${instance}-${Buffer.from(rawId).toString('base64url')}` : undefined)
+          : nativeTrace ? `${PROXY_ID}?${instance}-${Buffer.from(rawId).toString('base64url')}` : PROXY_ID
+        return reported ? reported.then(() => proxyId) : proxyId
       }
     },
   }]
