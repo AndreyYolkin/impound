@@ -1012,6 +1012,8 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         }
       }
 
+      // Every matcher is checked: one can suppress its own report without hiding another's.
+      let matched = false
       for (const matcher of matcherStates) {
         if (!includes(matcher, importer)) {
           continue
@@ -1037,7 +1039,6 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
         }
 
         const { options, warnedMessages } = matcher
-        let matched = false
         let formattedImporter: string | undefined
 
         for (const [pattern, warning, suggestions] of options.patterns) {
@@ -1103,10 +1104,10 @@ export const ImpoundPlugin = createUnplugin<ImpoundOptions>((globalOptions) => {
             matched = true
           }
         }
+      }
 
-        if (matched) {
-          return reported ? reported.then(() => PROXY_ID) : PROXY_ID
-        }
+      if (matched) {
+        return reported ? reported.then(() => PROXY_ID) : PROXY_ID
       }
     },
   }]
